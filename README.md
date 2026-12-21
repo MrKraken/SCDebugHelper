@@ -51,6 +51,8 @@ Only process the telemetry fields needed for the app feature you use. The app do
 
 Use a release installer from the maintainer or build from source. An unofficial community build must keep its community branding and must not use CIG names or logos in the fork name, icon, store listing, or branding.
 
+Official releases are built and published by GitHub Actions when a `vMAJOR.MINOR.PATCH` tag is pushed. Release notes are generated from merged pull requests. Windows installers are currently unsigned and may show a SmartScreen warning.
+
 ## Build from source
 
 ```powershell
