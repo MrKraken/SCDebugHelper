@@ -1,0 +1,107 @@
+use serde::Serialize;
+use tauri::{AppHandle, State};
+
+use crate::logtail::{Line, ProcessInfo};
+use crate::settings::Settings;
+use crate::state::{self, AppState, StatsStatus};
+use crate::telemetry::Snapshot;
+
+type Result<T> = std::result::Result<T, String>;
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> Settings {
+    state.settings()
+}
+
+/// Saves and applies the settings, returning what was actually stored (after normalizing).
+#[tauri::command]
+pub fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings> {
+    state::apply_settings(&app, settings)
+}
+
+#[tauri::command]
+pub fn get_snapshot(state: State<'_, AppState>) -> Option<Snapshot> {
+    state.telemetry.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|h| h.snapshot())
+}
+
+#[tauri::command]
+pub fn get_process(state: State<'_, AppState>) -> ProcessInfo {
+    state.log.process()
+}
+
+#[tauri::command]
+pub fn get_log_lines(state: State<'_, AppState>) -> Vec<Line> {
+    state.log.lines()
+}
+
+#[tauri::command]
+pub fn set_pinned(app: AppHandle, pinned: bool) {
+    state::update_settings(&app, |s| s.pinned = pinned);
+}
+
+#[tauri::command]
+pub fn set_micro_open(app: AppHandle, open: bool) {
+    state::update_settings(&app, |s| s.micro_open = open);
+}
+
+#[tauri::command]
+pub fn open_main(app: AppHandle, tab: Option<String>) {
+    match tab {
+        Some(tab) => state::open_main_tab(&app, &tab),
+        None => state::show_main(&app),
+    }
+}
+
+#[tauri::command]
+pub fn default_db_path() -> String {
+    sc_stats::default_db_path().display().to_string()
+}
+
+// ── Statistics ───────────────────────────────────────────────────────────────
+
+#[tauri::command]
+pub fn get_stats_status(state: State<'_, AppState>) -> StatsStatus {
+    state::stats_status(&state)
+}
+
+#[tauri::command]
+pub async fn get_stats_summary(state: State<'_, AppState>, query: sc_stats::query::Query) -> Result<sc_stats::query::Summary> {
+    let path = sc_stats::resolve_db_path(&state.settings().stats_db_path);
+    tauri::async_runtime::spawn_blocking(move || sc_stats::query::summary(&path, &query))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn get_stats_identities(state: State<'_, AppState>) -> Result<sc_stats::query::Identities> {
+    let path = sc_stats::resolve_db_path(&state.settings().stats_db_path);
+    tauri::async_runtime::spawn_blocking(move || sc_stats::query::identities(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Deletes recorded history. Intervals open right now are kept.
+#[tauri::command]
+pub async fn clear_stats(state: State<'_, AppState>) -> Result<()> {
+    let recorder = state.stats.recorder.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(recorder) = recorder {
+        return recorder.clear_history();
+    }
+    let path = sc_stats::resolve_db_path(&state.settings().stats_db_path);
+    if !path.exists() {
+        return Ok(());
+    }
+    let conn = sc_stats::db::open(&path)?;
+    sc_stats::db::clear_history(&conn).map_err(|e| e.to_string())
+}
+
+/// Used by the UI to show where the settings file lives.
+#[derive(Serialize)]
+pub struct Paths {
+    pub settings_dir: String,
+}
+
+#[tauri::command]
+pub fn get_paths() -> Paths {
+    Paths { settings_dir: crate::settings::dir().display().to_string() }
+}

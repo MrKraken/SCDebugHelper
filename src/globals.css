@@ -1,0 +1,54 @@
+@import "tailwindcss";
+
+@theme {
+  --color-gold: #C49636;
+  --color-gold-light: #D4A848;
+  --color-accent: #6A8E8E;
+  --color-accent-light: #7FA0A0;
+  --color-surface-900: #0B0D12;
+  --color-surface-800: #0F1318;
+  --color-surface-700: #161C26;
+  --color-surface-600: #1E2736;
+  --color-surface-500: #2C3A52;
+  --font-sans: 'Segoe UI', system-ui, sans-serif;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background-color: var(--color-surface-900);
+  color: #f1f5f9;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  overflow: hidden;
+}
+
+/* The micro-window is a transparent strip over the game. */
+html.micro,
+html.micro body {
+  background: transparent;
+}
+
+#root {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--color-surface-600);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-surface-500);
+}

@@ -1,0 +1,480 @@
+//! The recorder: owns the database connection, holds the writer lease, and runs a worker thread
+//! for process detection, heartbeats and retention.
+
+use crate::db::{self, SqliteSink};
+use crate::model::Frame;
+use crate::process;
+use crate::tracker::{GameProcess, Tracker};
+use sc_gamelog::{LogParser, Tailer, kind as log_kind};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+const SLOW_INTERVAL_MS: i64 = 5_000;
+const PURGE_INTERVAL_MS: i64 = 6 * 3_600_000;
+const DAY_MS: i64 = 86_400_000;
+/// Log events older than this when they are read (the game was already running, or the log was backed up) are
+/// not tagged with the telemetry's current location, vehicle and shard, which would be wrong for them.
+const LIVE_EVENT_MS: i64 = 15_000;
+
+#[derive(Debug, Clone)]
+pub struct RecorderConfig {
+    pub db_path: PathBuf,
+    /// Shown as the lease holder, e.g. `StarChatRPC` or `StarSocket`.
+    pub app: String,
+    /// Delete history older than this many days; 0 keeps everything.
+    pub retention_days: u32,
+    /// Track the StarCitizen.exe process. Disable in tests.
+    pub watch_process: bool,
+    /// Also record the events in the game's `Game.log`. Off keeps the log out of the database entirely.
+    pub ingest_log: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecorderState {
+    /// This instance holds the writer lease and is recording.
+    Recording,
+    /// Another instance is recording into the same database.
+    Passive,
+}
+
+/// Follows one `Game.log` and parses it.
+struct LogIngest {
+    tailer: Tailer,
+    parser: LogParser,
+    /// The account's current character, from the log's login lines; names the player for log events.
+    character: Option<String>,
+    last_error: Option<String>,
+}
+
+struct Inner {
+    tracker: Tracker<SqliteSink>,
+    owner: String,
+    app: String,
+    leader: bool,
+    retention_days: u32,
+    last_purge_ms: Option<i64>,
+    process: Option<Option<GameProcess>>,
+    log: Option<LogIngest>,
+    ingest_log: bool,
+}
+
+impl Inner {
+    fn exec(&self, sql: &str) -> bool {
+        match self.tracker.sink().conn.execute_batch(sql) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("stats: {sql}: {e}");
+                false
+            }
+        }
+    }
+
+    /// Follows `path` for Game.log events. A path already being followed keeps its position.
+    fn follow_game_log(&mut self, path: &Path) {
+        if !self.ingest_log {
+            return;
+        }
+        if self.log.as_ref().is_none_or(|l| l.tailer.path() != path) {
+            self.log = Some(LogIngest {
+                tailer: Tailer::new(path),
+                parser: LogParser::new(),
+                character: None,
+                last_error: None,
+            });
+        }
+    }
+
+    /// Settles contracts the telemetry called dropped or left open using the log's mission results, then explains
+    /// the aUEC changes (payouts, purchases, RRR fees) now that the log may have more to say about them.
+    fn settle_contracts(&mut self) {
+        if !self.leader {
+            return;
+        }
+        match db::reconcile_contract_outcomes(&self.tracker.sink().conn) {
+            Ok(n) if n > 0 => log::info!("stats: settled {n} contract outcomes from Game.log"),
+            Ok(_) => {}
+            Err(e) => log::warn!("stats: could not settle contract outcomes: {e}"),
+        }
+        if let Err(e) = crate::money::classify_money_events(&self.tracker.sink().conn, db::now_ms()) {
+            log::warn!("stats: could not classify aUEC changes: {e}");
+        }
+    }
+
+    /// Records the events written to Game.log since the last call. Only the lease holder reads the log.
+    fn ingest_log(&mut self, now: i64) {
+        if !self.leader {
+            return;
+        }
+        let Some(ingest) = self.log.as_mut() else { return };
+        let lines = match ingest.tailer.poll() {
+            Ok(lines) => {
+                ingest.last_error = None;
+                lines
+            }
+            Err(e) => {
+                let message = e.to_string();
+                if ingest.last_error.as_ref() != Some(&message) {
+                    log::warn!("stats: cannot read {}: {message}", ingest.tailer.path().display());
+                    ingest.last_error = Some(message);
+                }
+                return;
+            }
+        };
+        let events: Vec<_> = lines.iter().flat_map(|line| ingest.parser.parse_line(line)).collect();
+        for e in &events {
+            if e.kind == log_kind::LOGIN_CHARACTER && e.state.as_deref() == Some("current") {
+                ingest.character = e.subject.clone();
+            }
+        }
+        if events.is_empty() {
+            return;
+        }
+
+        let character = ingest.character.clone();
+        let oldest = (self.retention_days > 0).then(|| now - i64::from(self.retention_days) * DAY_MS);
+        let live = self.tracker.log_context();
+        if !self.exec("BEGIN") {
+            return;
+        }
+        for e in events.iter().filter(|e| oldest.is_none_or(|t| e.at_ms >= t)) {
+            let mut context = live.clone();
+            context.player = character.clone().or(context.player);
+            if now - e.at_ms > LIVE_EVENT_MS {
+                context.location = None;
+                context.vehicle = None;
+                context.shard_id = None;
+                context.shard_name = None;
+            }
+            if let Err(err) = db::record_log_event(&self.tracker.sink().conn, e, &context) {
+                log::warn!("stats: could not record a {} log event: {err}", e.kind);
+            }
+        }
+        self.exec("COMMIT");
+        self.settle_contracts();
+    }
+
+    /// Takes or refreshes the lease and writes a heartbeat; handles gaining and losing leadership.
+    fn maintain(&mut self, now: i64) {
+        if !self.exec("BEGIN IMMEDIATE") {
+            return;
+        }
+        let held = db::claim_lease(&self.tracker.sink().conn, &self.owner, &self.app, now);
+        match held {
+            Ok(true) => {
+                if !self.leader {
+                    match db::recover_open(&self.tracker.sink().conn) {
+                        Ok(n) if n > 0 => log::info!("stats: closed {n} intervals left open by a previous run"),
+                        Ok(_) => {}
+                        Err(e) => log::warn!("stats: crash recovery failed: {e}"),
+                    }
+                    self.leader = true;
+                    log::info!("stats: recording as {}", self.app);
+                    if let Some(p) = self.process.clone() {
+                        self.tracker.set_process(now, p.as_ref());
+                    }
+                }
+                self.tracker.heartbeat(now);
+            }
+            Ok(false) => {
+                if self.leader {
+                    self.leader = false;
+                    self.tracker.forget();
+                    log::info!("stats: another instance is recording; this one is passive");
+                }
+            }
+            Err(e) => log::warn!("stats: lease: {e}"),
+        }
+        self.exec("COMMIT");
+
+        if self.leader && self.last_purge_ms.is_none_or(|t| now - t >= PURGE_INTERVAL_MS) {
+            self.last_purge_ms = Some(now);
+            match db::purge_older_than(&self.tracker.sink().conn, self.retention_days, now) {
+                Ok(n) if n > 0 => log::info!("stats: purged {n} old rows"),
+                Ok(_) => {}
+                Err(e) => log::warn!("stats: retention purge failed: {e}"),
+            }
+        }
+    }
+
+    fn report_process(&mut self, now: i64, game: Option<GameProcess>) {
+        if let Some(path) = game.as_ref().and_then(|g| g.game_log.clone()) {
+            self.follow_game_log(&path);
+        }
+        if self.leader {
+            self.tracker.set_process(now, game.as_ref());
+        }
+        self.process = Some(game);
+    }
+}
+
+pub struct Recorder {
+    inner: Arc<Mutex<Inner>>,
+    db_path: PathBuf,
+    retention_days: u32,
+    ingest_log: bool,
+    stop: Option<mpsc::Sender<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+    inner.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn owner_id(app: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    format!("{app}-{}-{nanos}", std::process::id())
+}
+
+impl Recorder {
+    pub fn start(config: RecorderConfig) -> Result<Recorder, String> {
+        let conn = db::open(&config.db_path)?;
+        let mut inner = Inner {
+            tracker: Tracker::new(SqliteSink::new(conn)),
+            owner: owner_id(&config.app),
+            app: config.app.clone(),
+            leader: false,
+            retention_days: config.retention_days,
+            last_purge_ms: None,
+            process: None,
+            log: None,
+            ingest_log: config.ingest_log,
+        };
+        inner.maintain(db::now_ms());
+        let inner = Arc::new(Mutex::new(inner));
+
+        let (stop, rx) = mpsc::channel();
+        let worker = {
+            let inner = inner.clone();
+            let watch_process = config.watch_process;
+            std::thread::Builder::new()
+                .name("sc-stats".into())
+                .spawn(move || worker(inner, rx, watch_process))
+                .map_err(|e| format!("could not start the stats worker: {e}"))?
+        };
+        Ok(Recorder {
+            inner,
+            db_path: config.db_path,
+            retention_days: config.retention_days,
+            ingest_log: config.ingest_log,
+            stop: Some(stop),
+            worker: Some(worker),
+        })
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn retention_days(&self) -> u32 {
+        self.retention_days
+    }
+
+    pub fn ingest_log(&self) -> bool {
+        self.ingest_log
+    }
+
+    pub fn state(&self) -> RecorderState {
+        if lock(&self.inner).leader { RecorderState::Recording } else { RecorderState::Passive }
+    }
+
+    /// Feeds one telemetry message. Cheap when this instance is passive.
+    pub fn observe(&self, frame: &Frame) {
+        let mut inner = lock(&self.inner);
+        if inner.leader {
+            inner.tracker.apply(db::now_ms(), frame);
+        }
+    }
+
+    /// The telemetry stream went stale or offline.
+    pub fn stream_lost(&self) {
+        let mut inner = lock(&self.inner);
+        if inner.leader {
+            inner.tracker.stream_lost(db::now_ms());
+        }
+    }
+
+    /// Renews the lease now instead of waiting for the worker (used by tests and on settings changes).
+    pub fn refresh(&self) {
+        lock(&self.inner).maintain(db::now_ms());
+    }
+
+    /// Deletes recorded history, keeping intervals that are open right now.
+    pub fn clear_history(&self) -> Result<(), String> {
+        db::clear_history(&lock(&self.inner).tracker.sink().conn).map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        let mut inner = lock(&self.inner);
+        if inner.leader {
+            let now = db::now_ms();
+            inner.ingest_log(now);
+            inner.tracker.finish(now);
+            db::release_lease(&inner.tracker.sink().conn, &inner.owner);
+            inner.leader = false;
+        }
+    }
+}
+
+fn worker(inner: Arc<Mutex<Inner>>, stop: mpsc::Receiver<()>, watch_process: bool) {
+    let mut last_slow = db::now_ms();
+    loop {
+        match stop.recv_timeout(Duration::from_secs(1)) {
+            Err(RecvTimeoutError::Timeout) => {}
+            _ => return,
+        }
+        let now = db::now_ms();
+        if now - last_slow >= SLOW_INTERVAL_MS {
+            last_slow = now;
+            let game = watch_process.then(process::detect_game);
+            let mut inner = lock(&inner);
+            if let Some(game) = game {
+                inner.report_process(now, game);
+            }
+            inner.maintain(now);
+            inner.ingest_log(now);
+            inner.settle_contracts();
+        } else {
+            let mut inner = lock(&inner);
+            if inner.leader {
+                inner.tracker.tick(now);
+                inner.ingest_log(now);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::tests::temp_db;
+    use crate::model::{ActorObs, EventKind};
+
+    fn config(path: &Path, app: &str) -> RecorderConfig {
+        RecorderConfig { db_path: path.to_path_buf(), app: app.into(), retention_days: 0, watch_process: false, ingest_log: true }
+    }
+
+    fn count(path: &Path, sql: &str) -> i64 {
+        db::open(path).unwrap().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn frame() -> Frame {
+        Frame {
+            actor: Some(ActorObs { player: "K".into(), operator_mode: Some("flight".into()), ..Default::default() }),
+            events: vec![EventKind::Downed],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn records_and_closes_cleanly() {
+        let path = temp_db("recorder");
+        let recorder = Recorder::start(config(&path, "test")).unwrap();
+        assert_eq!(recorder.state(), RecorderState::Recording);
+        recorder.observe(&frame());
+        recorder.observe(&frame());
+        drop(recorder);
+
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM intervals WHERE kind = 'operator_mode'"), 1);
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM intervals WHERE open = 1"), 0, "shutdown closes intervals");
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM events WHERE kind = 'downed'"), 2);
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM writer"), 0, "shutdown releases the lease");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn only_one_instance_records_and_the_other_takes_over() {
+        let path = temp_db("handover");
+        let first = Recorder::start(config(&path, "app")).unwrap();
+        let second = Recorder::start(config(&path, "starsocket")).unwrap();
+        assert_eq!(first.state(), RecorderState::Recording);
+        assert_eq!(second.state(), RecorderState::Passive);
+
+        first.observe(&frame());
+        second.observe(&frame());
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM events"), 1, "the passive instance does not double-record");
+
+        drop(first);
+        second.refresh();
+        assert_eq!(second.state(), RecorderState::Recording);
+        second.observe(&frame());
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM events"), 2);
+        drop(second);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn game_log_events_are_recorded_once_and_only_by_the_leader() {
+        let path = temp_db("gamelog");
+        let log = path.parent().unwrap().join("Game.log");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &log,
+            "<2026-12-19T09:00:00.000Z> [Notice] <AccountLoginCharacterStatus_Character> Character: createdAt 1 - updatedAt 2 - geid 7 - accountId 9 - name Pilot - state STATE_CURRENT [Team]\n\
+             <2026-12-19T09:00:01.000Z> [Notice] <Actor Death> CActor::Kill: 'PU_Human_Enemy_GroundCombat_NPC_ASD_grunt_55' [55] in zone 'Z' killed by 'Pilot' [7] using 'rifle_1' [Class rifle] with damage type 'Bullet' from direction x: 0.1, y: 0.2, z: 0.3 [Team]\n",
+        )
+        .unwrap();
+
+        let leader = Recorder::start(config(&path, "app")).unwrap();
+        let passive = Recorder::start(config(&path, "starsocket")).unwrap();
+        for recorder in [&leader, &passive] {
+            let mut inner = lock(&recorder.inner);
+            inner.follow_game_log(&log);
+            inner.ingest_log(db::now_ms());
+            inner.ingest_log(db::now_ms());
+        }
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM log_events WHERE kind = 'kill'"), 1, "once, and only the leader reads");
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM log_events WHERE kind = 'login_character'"), 1);
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM log_events WHERE kind = 'kill' AND player = 'Pilot'"), 1, "named by the login line");
+
+        // A fresh reader (a restart, or a handover) reads the file from the top and records nothing twice.
+        drop(leader);
+        passive.refresh();
+        assert_eq!(passive.state(), RecorderState::Recording);
+        {
+            let mut inner = lock(&passive.inner);
+            inner.ingest_log(db::now_ms());
+        }
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM log_events"), 2);
+        drop(passive);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_new_writer_closes_intervals_left_by_a_crash() {
+        let path = temp_db("crash");
+        let recorder = Recorder::start(config(&path, "app")).unwrap();
+        recorder.observe(&frame());
+        drop(recorder);
+
+        // Make it look like the writer died: intervals still open and a stale lease.
+        let conn = db::open(&path).unwrap();
+        conn.execute("UPDATE intervals SET open = 1", []).unwrap();
+        conn.execute(
+            "INSERT INTO writer (id, owner, app, heartbeat_ms) VALUES (1, 'dead', 'app', ?1)",
+            [db::now_ms() - db::LEASE_STALE_MS - 1_000],
+        )
+        .unwrap();
+        drop(conn);
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM intervals WHERE open = 1"), 2);
+
+        let next = Recorder::start(config(&path, "app")).unwrap();
+        assert_eq!(next.state(), RecorderState::Recording);
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM intervals WHERE open = 1"), 0);
+        drop(next);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}

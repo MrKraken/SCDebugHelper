@@ -1,0 +1,46 @@
+{
+    "$schema": "https://schema.tauri.app/config/2",
+    "productName": "SC Debug Helper",
+    "version": "0.1.0",
+    "identifier": "dev.starcitizen.debughelper",
+    "build": {
+        "frontendDist": "../dist",
+        "devUrl": "http://localhost:5180",
+        "beforeDevCommand": "npm run dev",
+        "beforeBuildCommand": "npm run build"
+    },
+    "app": {
+        "windows": [
+            {
+                "label": "main",
+                "title": "SC Debug Helper",
+                "width": 640,
+                "height": 800,
+                "minWidth": 360,
+                "minHeight": 420,
+                "visible": false
+            },
+            {
+                "label": "micro",
+                "title": "SC Debug Micro",
+                "url": "index.html?view=micro",
+                "width": 560,
+                "height": 34,
+                "minWidth": 120,
+                "minHeight": 24,
+                "decorations": false,
+                "transparent": true,
+                "alwaysOnTop": true,
+                "skipTaskbar": true,
+                "shadow": false,
+                "visible": false
+            }
+        ],
+        "security": { "csp": null }
+    },
+    "bundle": {
+        "active": true,
+        "targets": ["nsis"],
+        "icon": ["icons/icon.ico", "icons/icon.png"]
+    }
+}

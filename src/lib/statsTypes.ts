@@ -1,0 +1,309 @@
+// Types for the statistics summary returned by the Rust `sc-stats` crate.
+
+export interface StatsQuery {
+    from_ms: number;
+    to_ms: number;
+    channel?: string | null;
+    /** Rows on an unnamed or blank channel (anything but LIVE, PTU, EPTU, TECH-PREVIEW). Ignored when `channel` is set. */
+    channel_other?: boolean;
+    /** Rows on any of these channels (e.g. PTU and EPTU). Ignored when `channel` is set. */
+    channels?: string[];
+    /** Rows recorded on this build branch. */
+    branch?: string | null;
+    player?: string | null;
+}
+
+export interface StatsEntry { key: string; label: string; ms: number }
+export interface StatsLocation { path: string[]; ms: number }
+export interface StatsVehicle { key: string; label: string; class: string; role: string | null; ms: number }
+
+export interface StatsEvent {
+    kind: string;
+    at_ms: number;
+    player: string | null;
+    channel: string | null;
+    location: string | null;
+    vehicle: string | null;
+    shard_id: string | null;
+    shard_name: string | null;
+}
+
+export interface StatsContract {
+    contract_id: string;
+    title: string;
+    giver_name: string;
+    player: string | null;
+    channel: string | null;
+    first_seen_ms: number;
+    last_seen_ms: number;
+    /** Objectives at the last sighting; null for contracts recorded before schema v4. */
+    objectives_completed: number | null;
+    objectives_total: number | null;
+    /** null while still tracked, or when the recording ended first. */
+    outcome: "completed" | "expired" | "dropped" | "abandoned" | "failed" | null;
+    /** aUEC paid when the mission completed (schema v6); null when not known. */
+    payout: number | null;
+}
+
+/** Outcomes of the contracts tracked in the range; `dropped` includes switching to another contract. */
+export interface StatsContractStats {
+    completed: number;
+    expired: number;
+    dropped: number;
+    abandoned: number;
+    failed: number;
+    open: number;
+    completed_avg_ms: number;
+    tracked_ms: number;
+}
+
+/** Contract outcomes for one mission giver (blank name = the game gave none). */
+export interface StatsContractGiver {
+    giver_name: string;
+    total: number;
+    completed: number;
+    expired: number;
+    dropped: number;
+    abandoned: number;
+    failed: number;
+    open: number;
+    completed_avg_ms: number;
+    /** aUEC paid for completed contracts (schema v6); null when not known. */
+    payout: number | null;
+}
+
+export interface StatsPlay {
+    /** StarCitizen.exe was running. */
+    running_ms: number;
+    in_game_ms: number;
+    front_end_ms: number;
+    loading_ms: number;
+    /** Loading intervals overlapping the range. */
+    loads: number;
+    longest_load_ms: number;
+}
+
+export interface StatsMoneyEvent { at_ms: number; delta: number; balance: number; location: string | null }
+
+export type StatsMoneyCategory =
+    | "contract_payout"
+    | "purchase"
+    | "sale"
+    | "rental"
+    | "refinery"
+    | "insurance_claim"
+    | "refuel"
+    | "rrr_fee_likely"
+    | "other"
+    | "unclassified";
+
+export interface StatsMoneyTransaction {
+    at_ms: number;
+    delta: number;
+    balance: number;
+    category: StatsMoneyCategory;
+    /** log = confirmed by Game.log, inferred = the seated-in-a-ship rule, none = unexplained. */
+    source: "log" | "inferred" | "none";
+    label: string | null;
+    location: string | null;
+    vehicle: string | null;
+}
+
+/** What the aUEC changes were (schema v6). */
+export interface StatsMoneyBreakdown {
+    categories: { category: StatsMoneyCategory; count: number; gained: number; spent: number; confirmed: number }[];
+    /** Seated losses nothing else explains: very likely repair, rearm and refuel fees (inferred). */
+    rrr: { count: number; spent: number; vehicles: { class: string; label: string; count: number; spent: number }[] };
+    payouts: { count: number; total: number; average: number; biggest: number };
+    /** Newest first. */
+    transactions: StatsMoneyTransaction[];
+}
+
+/** aUEC balance changes, each labelled with its likely cause where known. */
+export interface StatsEconomy {
+    changes: number;
+    net: number;
+    gained: number;
+    spent: number;
+    start_balance: number | null;
+    end_balance: number | null;
+    biggest_gain: StatsMoneyEvent | null;
+    biggest_loss: StatsMoneyEvent | null;
+    series: { at_ms: number; balance: number }[];
+    breakdown: StatsMoneyBreakdown;
+}
+
+export interface StatsShip {
+    landed_ms: number;
+    flying_ms: number;
+    /** Assumed m/s. */
+    top_speed: number;
+    /** Average speed while moving. */
+    avg_speed: number;
+    max_g: number;
+    distance_m: number;
+    max_altitude: number;
+    /** Fuel burned in the game's units; refuelling is not subtracted. */
+    hydrogen_used: number;
+    quantum_fuel_used: number;
+    vehicles: {
+        class: string;
+        label: string;
+        top_speed: number;
+        avg_speed: number;
+        max_g: number;
+        distance_m: number;
+        max_altitude: number;
+        hydrogen_used: number;
+        quantum_fuel_used: number;
+    }[];
+}
+
+/** Survival conditions: time spent with each (hungry, thirsty, intoxicated, low_oxygen, no_atmosphere). */
+export interface StatsSurvival {
+    conditions: StatsEntry[];
+    max_heart_rate: number;
+    avg_heart_rate: number;
+}
+
+export interface StatsSystems {
+    weapons_powered_ms: number;
+    shields_powered_ms: number;
+    boost_ms: number;
+    gimbals_locked_ms: number;
+    staggered_fire_ms: number;
+    presets: StatsEntry[];
+    /** IFCS settings that were on, by time. */
+    ifcs: StatsEntry[];
+    power_offs: number;
+    shield_offs: number;
+    weapon_offs: number;
+}
+
+/** Game-client performance on one build and channel. */
+export interface StatsClientBuild {
+    channel: string | null;
+    branch: string | null;
+    p4_change: string | null;
+    frames: number;
+    fps_avg: number;
+    fps_min: number | null;
+    frame_ms_avg: number;
+    frame_ms_max: number;
+    main_ms_avg: number;
+    render_ms_avg: number;
+    gpu_ms_avg: number;
+    vram_max_mb: number;
+    vram_budget_mb: number;
+}
+
+export interface StatsTravel {
+    jumps: number;
+    total_m: number;
+    avg_ms: number;
+    destinations: { name: string; jumps: number; distance_m: number }[];
+}
+
+export interface StatsCombat {
+    hull_lost_permille: number;
+    shield_collapses: number;
+    decoys_used: number;
+    noise_used: number;
+    vehicles: { class: string; label: string; hull_lost_permille: number; shield_collapses: number }[];
+}
+
+export interface StatsShardNetwork {
+    id: string;
+    name: string;
+    frames: number;
+    fps_avg: number | null;
+    fps_min: number | null;
+    ping_avg: number | null;
+    ping_max: number;
+    loss_avg: number;
+    loss_max: number;
+    hitches: number;
+}
+
+export interface StatsCount { key: string; count: number }
+
+/** Lights, LAMP, gear, warnings, hits and other cockpit and systems data. */
+export interface StatsCockpit {
+    /** Only the interval kinds that have time in the range; entries are time per state (`on` for flags). */
+    states: { kind: string; entries: StatsEntry[] }[];
+    /** Warning-panel alerts by `<annunciator>:<severity>`, e.g. `misl:major`. */
+    warnings: StatsCount[];
+    gear_deploys: number;
+    gear_retracts: number;
+    hits: { hull_count: number; hull_permille: number; shields: { face: string; count: number; permille: number }[] };
+    metrics: { metric: string; n: number; avg: number; min: number; max: number }[];
+}
+
+export interface StatsLogEvent {
+    at_ms: number;
+    kind: string;
+    subject: string | null;
+    target: string | null;
+    item: string | null;
+    zone: string | null;
+    state: string | null;
+}
+
+/** Events parsed from the game's Game.log (schema v5). */
+export interface StatsGameLog {
+    kills: { total: number; npc: number; creature: number; player: number; victims: StatsCount[]; weapons: StatsCount[] };
+    deaths: { total: number; killers: StatsCount[]; damage: StatsCount[] };
+    vehicles: { total: number; causes: StatsCount[] };
+    missions: {
+        accepted: number;
+        reputation: number;
+        ended: StatsCount[];
+        contracts: { title: string; accepted: number; reputation: number }[];
+    };
+    zones: StatsCount[];
+    insurance_claims: number;
+    disconnects: number;
+    sessions: { at_ms: number; build: string | null; environment: string | null }[];
+    recent: StatsLogEvent[];
+}
+
+export interface StatsSummary {
+    from_ms: number;
+    to_ms: number;
+    recorded: boolean;
+    play: StatsPlay;
+    /** Game-running time per channel key (blank = unknown channel); follows the channel filter. */
+    environments: StatsEntry[];
+    operator_modes: StatsEntry[];
+    quantum: StatsEntry[];
+    locations: StatsLocation[];
+    vehicles: StatsVehicle[];
+    shards: StatsEntry[];
+    deaths: { downed: number; dead: number; respawn: number; recent: StatsEvent[] };
+    contracts: StatsContract[];
+    contract_stats: StatsContractStats;
+    contract_givers: StatsContractGiver[];
+    economy: StatsEconomy;
+    ship: StatsShip;
+    foot: { locomotion: StatsEntry[]; time_split: StatsEntry[]; game_modes: StatsEntry[]; menu_ms: number };
+    crime: { levels: StatsEntry[]; wanted_ms: number; peak: number };
+    travel: StatsTravel;
+    combat: StatsCombat;
+    survival: StatsSurvival;
+    systems: StatsSystems;
+    network: StatsShardNetwork[];
+    /** Game-client performance per build, newest first. */
+    client: StatsClientBuild[];
+    game_log: StatsGameLog;
+    cockpit: StatsCockpit;
+}
+
+export interface StatsIdentities {
+    players: string[];
+    channels: string[];
+    /** Build branches recorded from build_manifest.id (e.g. "sc-alpha-5.0.0"). */
+    branches: string[];
+    first_ms: number | null;
+    last_ms: number | null;
+}
+

@@ -1,0 +1,12 @@
+[package]
+name = "sc-gamelog"
+version = "0.1.0"
+edition = "2024"
+description = "Parses Star Citizen's Game.log into structured events and follows the file while the game runs"
+publish = false
+
+# Keep this package out of any parent workspace.
+[workspace]
+
+[dependencies]
+serde_json = "1"

@@ -1,0 +1,22 @@
+SC Debug Helper by MrKraken
+
+This project includes or is derived from materials provided by the
+Star Citizen SDK:
+
+- Star Citizen telemetry Protocol Buffers schemas in `protos/sc/game/telemetry/v1/`
+- Telemetry integration patterns and documentation
+- The passphrase profile-format concept described by the SDK and its tools
+
+The Star Citizen Developer Terms and Licence in `LICENSE` covers those
+SDK materials. Files under the SDK's `/assets` directory are not covered
+by that licence.
+
+Star Citizen, Squadron 42, Roberts Space Industries, Cloud Imperium
+Games, and related names and logos are trademarks of Cloud Imperium
+Games. See `TRADEMARKS.md`.
+
+This project is unofficial and independent. It is neither endorsed nor
+supported by Roberts Space Industries or Cloud Imperium Games.
+
+Third-party software keeps its own licences. Required licence and notice
+texts must be included with source and packaged distributions.

@@ -1,0 +1,21 @@
+{
+    "$schema": "https://schema.tauri.app/config/2/default-permission.json",
+    "identifier": "default",
+    "description": "Default permissions for both windows",
+    "windows": ["main", "micro"],
+    "permissions": [
+        "core:default",
+        "core:window:allow-start-dragging",
+        "core:webview:allow-set-webview-zoom",
+        "core:window:allow-start-resize-dragging",
+        "core:window:allow-set-always-on-top",
+        "core:window:allow-hide",
+        "core:window:allow-show",
+        "core:window:allow-close",
+        "core:window:allow-set-size",
+        "dialog:default",
+        "clipboard-manager:allow-write-text",
+        "log:default",
+        "window-state:default"
+    ]
+}
