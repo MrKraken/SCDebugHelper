@@ -118,7 +118,7 @@ export default function StatsView() {
         : status?.error
             ? `Recording failed: ${status.error}`
             : status?.state === "passive"
-                ? "Another app (e.g. StarSocket) is recording into this database."
+                ? "Another instance is recording into this database."
                 : status?.state === "recording"
                     ? "Recording."
                     : "Starting…";

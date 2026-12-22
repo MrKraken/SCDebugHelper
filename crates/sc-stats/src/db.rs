@@ -1002,11 +1002,11 @@ pub(crate) mod tests {
         let a = open(&path).unwrap();
         let b = open(&path).unwrap();
         assert!(claim_lease(&a, "a", "app", 1_000).unwrap());
-        assert!(!claim_lease(&b, "b", "starsocket", 2_000).unwrap(), "fresh lease blocks the other writer");
+        assert!(!claim_lease(&b, "b", "other-instance", 2_000).unwrap(), "fresh lease blocks the other writer");
         assert!(claim_lease(&a, "a", "app", 10_000).unwrap(), "holder refreshes");
-        assert!(!claim_lease(&b, "b", "starsocket", 10_000 + LEASE_STALE_MS).unwrap());
-        assert!(claim_lease(&b, "b", "starsocket", 10_001 + LEASE_STALE_MS).unwrap(), "stale lease is taken over");
-        assert_eq!(lease_holder(&a).unwrap().unwrap().1, "starsocket");
+        assert!(!claim_lease(&b, "b", "other-instance", 10_000 + LEASE_STALE_MS).unwrap());
+        assert!(claim_lease(&b, "b", "other-instance", 10_001 + LEASE_STALE_MS).unwrap(), "stale lease is taken over");
+        assert_eq!(lease_holder(&a).unwrap().unwrap().1, "other-instance");
         release_lease(&b, "b");
         assert!(claim_lease(&a, "a", "app", 11_000 + LEASE_STALE_MS).unwrap(), "released lease is free at once");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

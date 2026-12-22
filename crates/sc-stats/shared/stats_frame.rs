@@ -1,7 +1,7 @@
 // Maps game telemetry messages into the statistics recorder's neutral observations.
 //
-// Not a module of this crate: the desktop app and StarSocket each `include!` this file next to their own
-// generated `proto` module, so the mapping exists once. The including module must have `proto`,
+// Not a module of this crate: it is shared with generated telemetry mapping code. The including module
+// must have `proto`,
 // `TelemetryStreamResponse` and a `short_enum(Option<&str>, &str) -> Option<String>` helper in scope.
 
 fn stats_event(event: &proto::GameEvent) -> Option<sc_stats::EventKind> {

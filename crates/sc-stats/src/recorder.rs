@@ -23,7 +23,7 @@ const LIVE_EVENT_MS: i64 = 15_000;
 #[derive(Debug, Clone)]
 pub struct RecorderConfig {
     pub db_path: PathBuf,
-    /// Shown as the lease holder, e.g. `StarChatRPC` or `StarSocket`.
+    /// Shown as the database writer lease holder.
     pub app: String,
     /// Delete history older than this many days; 0 keeps everything.
     pub retention_days: u32,
@@ -399,7 +399,7 @@ mod tests {
     fn only_one_instance_records_and_the_other_takes_over() {
         let path = temp_db("handover");
         let first = Recorder::start(config(&path, "app")).unwrap();
-        let second = Recorder::start(config(&path, "starsocket")).unwrap();
+        let second = Recorder::start(config(&path, "other-instance")).unwrap();
         assert_eq!(first.state(), RecorderState::Recording);
         assert_eq!(second.state(), RecorderState::Passive);
 
@@ -429,7 +429,7 @@ mod tests {
         .unwrap();
 
         let leader = Recorder::start(config(&path, "app")).unwrap();
-        let passive = Recorder::start(config(&path, "starsocket")).unwrap();
+        let passive = Recorder::start(config(&path, "other-instance")).unwrap();
         for recorder in [&leader, &passive] {
             let mut inner = lock(&recorder.inner);
             inner.follow_game_log(&log);
