@@ -104,6 +104,29 @@ pub async fn import_log_backups(state: State<'_, AppState>) -> Result<sc_stats::
     .map_err(|e| e.to_string())?
 }
 
+/// Records an account wipe (what was reset, for whom, on which backend, and when).
+#[tauri::command]
+pub async fn record_wipe(state: State<'_, AppState>, wipe: sc_stats::wipes::Wipe) -> Result<i64> {
+    let path = sc_stats::resolve_db_path(&state.settings().stats_db_path);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = sc_stats::db::open(&path)?;
+        sc_stats::wipes::record_wipe(&conn, &wipe, now_ms())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn delete_wipe(state: State<'_, AppState>, id: i64) -> Result<()> {
+    let path = sc_stats::resolve_db_path(&state.settings().stats_db_path);
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = sc_stats::db::open(&path)?;
+        sc_stats::wipes::delete_wipe(&conn, id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

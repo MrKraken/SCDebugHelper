@@ -1,7 +1,7 @@
 //! The money breakdown of the stats summary: what the aUEC changes were (payouts, purchases, RRR fees, ...) as
 //! labelled by [`crate::money`] (schema v6).
 
-use crate::query::{Query, class_label, err, event_filter};
+use crate::query::{Query, class_label, err};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -72,7 +72,7 @@ const RRR_CATEGORIES: &str = "category IN ('rrr_fee_likely', 'refuel')";
 
 pub(crate) fn breakdown(conn: &Connection, q: &Query) -> Result<Breakdown, String> {
     let args = params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()];
-    let filter = event_filter(q);
+    let filter = format!("{} AND NOT ({})", q.money_filter(), q.wipe_jump_sql());
 
     let mut stmt = conn
         .prepare(&format!(

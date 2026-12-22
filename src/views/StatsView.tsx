@@ -31,6 +31,7 @@ import { ClientSection, ContractsSection, SurvivalSection, SystemsSection } from
 import { GameLogSection } from "../components/StatsGameLog";
 import { CockpitSection } from "../components/StatsCockpit";
 import { MoneyBreakdownSection } from "../components/StatsMoney";
+import { WipesSection } from "../components/StatsWipes";
 import { useSettingsStore } from "../stores/settingsStore";
 import { useStatsStore } from "../stores/statsStore";
 import { STREAMER_BLUR, useStreamerStore } from "../stores/streamerStore";
@@ -61,6 +62,7 @@ export default function StatsView() {
     const [channel, setChannel] = useState("");
     const [branch, setBranch] = useState("");
     const [player, setPlayer] = useState("");
+    const [includePreWipe, setIncludePreWipe] = useState(false);
     const [summary, setSummary] = useState<StatsSummary | null>(null);
     const [identities, setIdentities] = useState<StatsIdentities | null>(null);
     const [error, setError] = useState<string | null>(null);
@@ -76,7 +78,13 @@ export default function StatsView() {
         setLoading(true);
         try {
             const [s, ids] = await Promise.all([
-                api.getStatsSummary({ ...range, channel: channel || null, branch: branch || null, player: player || null }),
+                api.getStatsSummary({
+                    ...range,
+                    channel: channel || null,
+                    branch: branch || null,
+                    player: player || null,
+                    include_pre_wipe: includePreWipe,
+                }),
                 api.getStatsIdentities(),
             ]);
             setSummary(s);
@@ -87,7 +95,7 @@ export default function StatsView() {
         } finally {
             setLoading(false);
         }
-    }, [preset, custom, channel, branch, player, dbPath]);
+    }, [preset, custom, channel, branch, player, includePreWipe, dbPath]);
 
     useEffect(() => {
         void load();
@@ -168,6 +176,15 @@ export default function StatsView() {
                             <option value="">All players</option>
                             {identities.players.map((p) => <option key={p} value={p}>{p}</option>)}
                         </select>
+                    )}
+                    {summary && summary.wipes.length > 0 && (
+                        <label
+                            className="flex items-center gap-1.5 text-xs text-slate-400"
+                            title="By default each wiped category (aUEC, blueprints) starts at its latest wipe in the range"
+                        >
+                            <input type="checkbox" checked={includePreWipe} onChange={(e) => setIncludePreWipe(e.target.checked)} />
+                            Include pre-wipe data
+                        </label>
                     )}
                     <button
                         onClick={() => void load()}
@@ -280,9 +297,10 @@ export default function StatsView() {
                         </Section>
 
                         <ContractsSection summary={summary} />
-                        <GameLogSection summary={summary} onImported={() => void load()} />
+                        <GameLogSection summary={summary} view={{ player, includePreWipe }} onImported={() => void load()} />
 
-                        <EconomySection summary={summary} />
+                        <WipesSection summary={summary} identities={identities} player={player} onChanged={() => void load()} />
+                        <EconomySection summary={summary} view={{ player, includePreWipe }} />
                         <MoneyBreakdownSection summary={summary} />
                         <ShipSection summary={summary} />
                         <SystemsSection summary={summary} />

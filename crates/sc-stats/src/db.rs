@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sc_gamelog::LogEvent;
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 
 /// The schema version this build writes. Databases newer than this are refused for writing (see [`open`]).
 pub const SUPPORTED_SCHEMA: i32 = SCHEMA_VERSION;
@@ -232,6 +232,22 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
                  open INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS metrics_metric_start ON metrics(metric, start_ms);",
+        )?;
+    }
+    if version < 8 {
+        // v8: account wipes the player records by hand. They break time-range stats per player and backend.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS wipes (
+                 id INTEGER PRIMARY KEY,
+                 player TEXT NOT NULL,
+                 backend TEXT NOT NULL,
+                 at_ms INTEGER NOT NULL,
+                 auec INTEGER NOT NULL DEFAULT 0,
+                 rep INTEGER NOT NULL DEFAULT 0,
+                 blueprints INTEGER NOT NULL DEFAULT 0,
+                 created_ms INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS wipes_player_backend_at ON wipes(player, backend, at_ms);",
         )?;
     }
     if version < SCHEMA_VERSION {

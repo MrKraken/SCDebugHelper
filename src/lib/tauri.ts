@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { StatsIdentities, StatsImportResult, StatsQuery, StatsSummary } from "./statsTypes";
+import type { StatsIdentities, StatsImportResult, StatsQuery, StatsSummary, StatsWipe } from "./statsTypes";
 
 export * from "./statsTypes";
 
@@ -120,5 +120,7 @@ export const api = {
     getStatsSummary: (query: StatsQuery) => invoke<StatsSummary>("get_stats_summary", { query }),
     getStatsIdentities: () => invoke<StatsIdentities>("get_stats_identities"),
     importLogBackups: () => invoke<StatsImportResult>("import_log_backups"),
+    recordWipe: (wipe: Omit<StatsWipe, "id">) => invoke<number>("record_wipe", { wipe: { id: 0, ...wipe } }),
+    deleteWipe: (id: number) => invoke<void>("delete_wipe", { id }),
     clearStats: () => invoke<void>("clear_stats"),
 };

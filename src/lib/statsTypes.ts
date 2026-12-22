@@ -11,6 +11,19 @@ export interface StatsQuery {
     /** Rows recorded on this build branch. */
     branch?: string | null;
     player?: string | null;
+    /** Keep rows from before a recorded wipe. By default each wiped category starts at the latest wipe in range. */
+    include_pre_wipe?: boolean;
+}
+
+/** An account wipe the player recorded: per player and backend, with what it reset. */
+export interface StatsWipe {
+    id: number;
+    player: string;
+    backend: "LIVE" | "PTU";
+    at_ms: number;
+    auec: boolean;
+    rep: boolean;
+    blueprints: boolean;
 }
 
 export interface StatsEntry { key: string; label: string; ms: number }
@@ -133,6 +146,12 @@ export interface StatsEconomy {
     breakdown: StatsMoneyBreakdown;
 }
 
+/** aUEC for one backend: LIVE and PTU are separate accounts, so they are never added together. */
+export interface StatsBackendEconomy extends StatsEconomy {
+    /** `LIVE`, `PTU`, or blank for rows recorded without a channel. */
+    backend: string;
+}
+
 export interface StatsShip {
     landed_ms: number;
     flying_ms: number;
@@ -252,6 +271,15 @@ export interface StatsLogEvent {
     channel: string | null;
 }
 
+export interface StatsBlueprint {
+    at_ms: number;
+    name: string;
+    channel: string | null;
+    player: string | null;
+    /** Received before a recorded blueprint wipe (only present when pre-wipe data was asked for). */
+    pre_wipe: boolean;
+}
+
 /** Events parsed from the game's Game.log (schema v5). */
 export interface StatsGameLog {
     kills: { total: number; npc: number; creature: number; player: number; victims: StatsCount[]; weapons: StatsCount[] };
@@ -263,7 +291,8 @@ export interface StatsGameLog {
         ended: StatsCount[];
         contracts: { title: string; accepted: number; reputation: number }[];
     };
-    blueprints: { total: number; items: StatsCount[] };
+    /** Newest first. */
+    blueprints: { received: StatsBlueprint[] };
     zones: StatsCount[];
     insurance_claims: number;
     disconnects: number;
@@ -287,7 +316,12 @@ export interface StatsSummary {
     contracts: StatsContract[];
     contract_stats: StatsContractStats;
     contract_givers: StatsContractGiver[];
+    /** The whole range together; with both LIVE and PTU in view use `economy_backends` instead. */
     economy: StatsEconomy;
+    /** aUEC per backend (LIVE, PTU), each with its own balance series and breakdown. */
+    economy_backends: StatsBackendEconomy[];
+    /** Every recorded wipe, newest first. */
+    wipes: StatsWipe[];
     ship: StatsShip;
     foot: { locomotion: StatsEntry[]; time_split: StatsEntry[]; game_modes: StatsEntry[]; menu_ms: number };
     crime: { levels: StatsEntry[]; wanted_ms: number; peak: number };

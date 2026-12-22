@@ -1,4 +1,4 @@
-import type { StatsMoneyCategory, StatsMoneyTransaction, StatsSummary } from "../lib/tauri";
+import type { StatsMoneyBreakdown, StatsMoneyCategory, StatsMoneyTransaction, StatsSummary } from "../lib/tauri";
 import { formatCredits, formatSignedCredits, formatUtcDateTime, lastPlace } from "../lib/statsRange";
 import { Empty, KV, th } from "./StatsExtras";
 import { Section } from "./StatsParts";
@@ -38,15 +38,10 @@ function Badge({ t }: { t: StatsMoneyTransaction }) {
     );
 }
 
-export function MoneyBreakdownSection({ summary }: { summary: StatsSummary }) {
-    const b = summary.economy.breakdown;
-    if (summary.economy.changes === 0 || b.categories.length === 0) return null;
+function BreakdownBody({ b }: { b: StatsMoneyBreakdown }) {
     const rrr = b.rrr;
     return (
-        <Section
-            title="aUEC breakdown"
-            hint="Contract payouts and purchases are matched to Game.log; a loss while seated in a ship that nothing else explains is very likely a repair, rearm or refuel fee"
-        >
+        <>
             <div className="grid gap-x-8 gap-y-4 md:grid-cols-3">
                 <div className="space-y-1.5">
                     {b.categories.map((c) => {
@@ -117,6 +112,24 @@ export function MoneyBreakdownSection({ summary }: { summary: StatsSummary }) {
                     </tbody>
                 </table>
             )}
+        </>
+    );
+}
+
+export function MoneyBreakdownSection({ summary }: { summary: StatsSummary }) {
+    const shown = (summary.economy_backends ?? []).filter((e) => e.changes > 0 && e.breakdown.categories.length > 0);
+    if (shown.length === 0) return null;
+    return (
+        <Section
+            title="aUEC breakdown"
+            hint="Contract payouts and purchases are matched to Game.log; a loss while seated in a ship that nothing else explains is very likely a repair, rearm or refuel fee"
+        >
+            {shown.map((e) => (
+                <div key={e.backend} className="space-y-3">
+                    {shown.length > 1 && <h3 className="text-[11px] uppercase tracking-wider text-slate-600">{e.backend || "Unknown environment"}</h3>}
+                    <BreakdownBody b={e.breakdown} />
+                </div>
+            ))}
         </Section>
     );
 }

@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { api } from "../lib/tauri";
 import { channelLabel } from "../lib/environment";
-import type { StatsCount, StatsLogEvent, StatsSummary } from "../lib/tauri";
+import type { StatsBlueprint, StatsCount, StatsLogEvent, StatsSummary } from "../lib/tauri";
 import { formatUtcDateTime } from "../lib/statsRange";
-import { Empty, KV, th } from "./StatsExtras";
+import { Empty, KV, WipeNote, th } from "./StatsExtras";
+import type { WipeView } from "../lib/wipes";
 import { Section, Stat } from "./StatsParts";
 
 /** NPC archetypes read `PU_Human_Enemy_GroundCombat_NPC_ASD_grunt`; show the part that tells them apart. */
@@ -53,6 +54,45 @@ function describe(e: StatsLogEvent): { what: string; detail: string } {
     }
 }
 
+/** Each award with when and on which environment. Rows from before a wipe (shown only on request) are dimmed. */
+function BlueprintList({ items, summary, view }: { items: StatsBlueprint[]; summary: StatsSummary; view: WipeView }) {
+    return (
+        <div>
+            <div className="mb-1 flex flex-wrap items-baseline gap-x-3">
+                <h3 className="text-[11px] uppercase tracking-wider text-slate-600">Blueprints received</h3>
+                {["LIVE", "PTU"].map((b) => (
+                    <WipeNote key={b} summary={summary} backend={b} flag="blueprints" view={view} showBackend />
+                ))}
+            </div>
+            <table className="w-full text-xs">
+                <thead className="text-left text-slate-600">
+                    <tr>
+                        <th className={th}>Blueprint</th>
+                        <th className={th}>Received</th>
+                        <th className="py-1 font-normal">Environment</th>
+                    </tr>
+                </thead>
+                <tbody className="text-slate-300">
+                    {items.map((b, i) => (
+                        <tr key={`${b.at_ms}-${i}`} className={`border-t border-surface-700 ${b.pre_wipe ? "opacity-50" : ""}`}>
+                            <td className="py-1 pr-2">
+                                {b.name}
+                                {b.pre_wipe && (
+                                    <span className="ml-2 rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] uppercase tracking-wider text-amber-400" title="Received before a recorded wipe">
+                                        pre-wipe
+                                    </span>
+                                )}
+                            </td>
+                            <td className="py-1 pr-2 whitespace-nowrap">{formatUtcDateTime(b.at_ms)}</td>
+                            <td className="py-1">{channelLabel(b.channel)}</td>
+                        </tr>
+                    ))}
+                </tbody>
+            </table>
+        </div>
+    );
+}
+
 function ImportLogs({ onDone }: { onDone: () => void }) {
     const [busy, setBusy] = useState(false);
     const [message, setMessage] = useState<string | null>(null);
@@ -84,10 +124,10 @@ function ImportLogs({ onDone }: { onDone: () => void }) {
     );
 }
 
-export function GameLogSection({ summary, onImported }: { summary: StatsSummary; onImported: () => void }) {
+export function GameLogSection({ summary, view, onImported }: { summary: StatsSummary; view: WipeView; onImported: () => void }) {
     const g = summary.game_log;
     const empty =
-        g.kills.total + g.deaths.total + g.vehicles.total + g.missions.accepted + g.zones.length + g.insurance_claims + g.sessions.length + g.blueprints.total === 0 &&
+        g.kills.total + g.deaths.total + g.vehicles.total + g.missions.accepted + g.zones.length + g.insurance_claims + g.sessions.length + g.blueprints.received.length === 0 &&
         g.missions.ended.length === 0;
     return (
         <Section title="Game.log">
@@ -125,10 +165,6 @@ export function GameLogSection({ summary, onImported }: { summary: StatsSummary;
                             <CountBars items={g.missions.ended} />
                         </div>
                         <div>
-                            <h3 className="text-[11px] uppercase tracking-wider text-slate-600 mb-1">Blueprints received · {g.blueprints.total}</h3>
-                            <CountBars items={g.blueprints.items} />
-                        </div>
-                        <div>
                             <h3 className="text-[11px] uppercase tracking-wider text-slate-600 mb-1">Zones entered</h3>
                             <CountBars items={g.zones} />
                         </div>
@@ -139,6 +175,8 @@ export function GameLogSection({ summary, onImported }: { summary: StatsSummary;
                         <KV label="Server disconnects" value={String(g.disconnects)} />
                         <KV label="Game sessions" value={String(g.sessions.length)} hint="Most recent ten are listed below" />
                     </div>
+
+                    {g.blueprints.received.length > 0 && <BlueprintList items={g.blueprints.received} summary={summary} view={view} />}
 
                     {g.missions.contracts.length > 0 && (
                         <table className="w-full text-xs">

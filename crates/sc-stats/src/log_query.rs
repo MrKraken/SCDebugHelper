@@ -8,6 +8,7 @@ use serde::Serialize;
 const TOP: i64 = 15;
 const RECENT: i64 = 40;
 const SESSIONS: i64 = 10;
+pub const BLUEPRINTS: i64 = 500;
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct Count {
@@ -61,11 +62,22 @@ pub struct LogMissions {
     pub contracts: Vec<LogContract>,
 }
 
+/// One blueprint award.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct BlueprintEntry {
+    pub at_ms: i64,
+    pub name: String,
+    /// The game channel (`LIVE`, `PTU`, ...) it was received on.
+    pub channel: Option<String>,
+    pub player: Option<String>,
+    /// Received before a recorded blueprint wipe. Only present when pre-wipe data was asked for.
+    pub pre_wipe: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct LogBlueprints {
-    pub total: i64,
-    /// By blueprint name, most awarded first.
-    pub items: Vec<Count>,
+    /// Newest first, at most [`BLUEPRINTS`].
+    pub received: Vec<BlueprintEntry>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -190,8 +202,21 @@ fn missions(conn: &Connection, q: &Query) -> Result<LogMissions, String> {
 }
 
 fn blueprints(conn: &Connection, q: &Query) -> Result<LogBlueprints, String> {
-    const BP: &str = "kind = 'blueprint_received'";
-    Ok(LogBlueprints { total: scalar(conn, q, "COUNT(*)", BP)?, items: counts(conn, q, "subject", BP)? })
+    let sql = format!(
+        "SELECT at_ms, subject, channel, player, {} FROM log_events
+         WHERE kind = 'blueprint_received' AND subject IS NOT NULL AND {} AND {}
+         ORDER BY at_ms DESC, id DESC LIMIT {BLUEPRINTS}",
+        q.pre_wipe_expr("log_events", "blueprints"),
+        event_filter(q),
+        q.wipe_clause("log_events", "blueprints")
+    );
+    let mut stmt = conn.prepare(&sql).map_err(err)?;
+    let rows = stmt
+        .query_map(params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], |r| {
+            Ok(BlueprintEntry { at_ms: r.get(0)?, name: r.get(1)?, channel: r.get(2)?, player: r.get(3)?, pre_wipe: r.get(4)? })
+        })
+        .map_err(err)?;
+    Ok(LogBlueprints { received: rows.collect::<Result<_, _>>().map_err(err)? })
 }
 
 fn sessions(conn: &Connection, q: &Query) -> Result<Vec<LogSession>, String> {
@@ -211,10 +236,11 @@ fn sessions(conn: &Connection, q: &Query) -> Result<Vec<LogSession>, String> {
 fn recent(conn: &Connection, q: &Query) -> Result<Vec<LogEventEntry>, String> {
     let sql = format!(
         "SELECT at_ms, kind, subject, target, item, zone, state, channel FROM log_events
-         WHERE (kind IN ('vehicle_destroyed', 'mission_end', 'contract_accepted',
-                         'blueprint_received')
+         WHERE (kind IN ('vehicle_destroyed', 'mission_end', 'contract_accepted')
+                OR (kind = 'blueprint_received' AND {})
                 OR (kind = 'kill' AND (target = player OR subject = player))) AND {}
          ORDER BY at_ms DESC, id DESC LIMIT {RECENT}",
+        q.wipe_clause("log_events", "blueprints"),
         event_filter(q)
     );
     let mut stmt = conn.prepare(&sql).map_err(err)?;
@@ -287,15 +313,66 @@ mod tests {
 
         let read = crate::query::open_read(&path).unwrap().unwrap();
         let all = game_log(&read, &range(Some("Pilot"))).unwrap();
-        assert_eq!(all.blueprints.total, 3);
-        assert_eq!(all.blueprints.items[0], Count { key: "Testudo Legs".into(), count: 2 });
+        let names: Vec<_> = all.blueprints.received.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["Gallant Rifle", "Testudo Legs", "Testudo Legs"], "newest first, repeats kept");
+        assert_eq!(all.blueprints.received[0].channel.as_deref(), Some("PTU"));
         assert_eq!(all.recent[0].channel.as_deref(), Some("PTU"));
 
         let mut q = range(Some("Pilot"));
         q.channel = Some("LIVE".into());
         let live = game_log(&read, &q).unwrap();
-        assert_eq!(live.blueprints.total, 2);
-        assert_eq!(live.blueprints.items.len(), 1);
+        assert_eq!(live.blueprints.received.len(), 2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_blueprint_wipe_only_breaks_its_own_backend() {
+        use crate::wipes::{Wipe, record_wipe};
+        let path = temp_db("log_blueprint_wipe");
+        let conn = db::open(&path).unwrap();
+        let line = |name: &str, t: &str| {
+            format!("<2026-12-19T{t}Z> [Notice] <SHUDEvent_OnNotification> Added notification \"Received Blueprint: {name}: \" [45] to queue. New queue size: 1, MissionId: [00000000-0000-0000-0000-000000000000], ObjectiveId: [] [Team]")
+        };
+        let mut parser = LogParser::new();
+        let mut at = |channel: &str, name: &str, t: &str| {
+            let context = LogContext { player: Some("Pilot".into()), channel: Some(channel.into()), ..Default::default() };
+            for e in parser.parse_line(&line(name, t)) {
+                db::record_log_event(&conn, &e, &context).unwrap();
+                return e.at_ms;
+            }
+            unreachable!()
+        };
+        let before = at("PTU", "Old PTU", "09:00:00.000");
+        at("LIVE", "Live Before", "09:01:00.000");
+        let wipe_at = before + 90_000;
+        at("PTU", "New PTU", "09:03:00.000");
+        record_wipe(
+            &conn,
+            &Wipe { id: 0, player: "Pilot".into(), backend: "PTU".into(), at_ms: wipe_at, auec: false, rep: false, blueprints: true },
+            0,
+        )
+        .unwrap();
+        drop(conn);
+
+        let read = crate::query::open_read(&path).unwrap().unwrap();
+        let names = |q: &Query| {
+            game_log(&read, q).unwrap().blueprints.received.iter().map(|b| (b.name.clone(), b.pre_wipe)).collect::<Vec<_>>()
+        };
+        let clamped = names(&range(Some("Pilot")));
+        assert_eq!(clamped, [("New PTU".to_string(), false), ("Live Before".to_string(), false)], "PTU history before the wipe is gone; LIVE is untouched");
+
+        let mut all = range(Some("Pilot"));
+        all.include_pre_wipe = true;
+        let shown = names(&all);
+        assert_eq!(
+            shown,
+            [("New PTU".to_string(), false), ("Live Before".to_string(), false), ("Old PTU".to_string(), true)],
+            "pre-wipe rows come back, flagged"
+        );
+
+        let mut ended_before = range(Some("Pilot"));
+        ended_before.to_ms = wipe_at - 1;
+        assert!(names(&ended_before).iter().any(|(n, _)| n == "Old PTU"), "a range that ends before the wipe still shows it");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

@@ -14,6 +14,7 @@ pub mod process;
 pub mod query;
 pub mod recorder;
 pub mod tracker;
+pub mod wipes;
 
 pub use db::{default_db_path, resolve_db_path};
 pub use model::{

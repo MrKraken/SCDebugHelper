@@ -27,9 +27,19 @@ pub struct Query {
     /// Only rows recorded on this build branch (e.g. `sc-alpha-5.0.0`).
     #[serde(default)]
     pub branch: Option<String>,
+    /// Keep rows from before a recorded wipe. By default each flagged category starts at the player's latest
+    /// wipe on that backend (inside the range).
+    #[serde(default)]
+    pub include_pre_wipe: bool,
     /// Set by `summary` for databases older than schema v3, which have no `branch` column.
     #[serde(skip)]
     no_build_columns: bool,
+    /// Set by `summary` for databases older than schema v8, which have no `wipes` table.
+    #[serde(skip)]
+    no_wipes: bool,
+    /// Set by `summary` to build one backend's aUEC breakdown (`LIVE` or `PTU`).
+    #[serde(skip)]
+    backend_only: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -164,7 +174,13 @@ pub struct Summary {
     pub contract_stats: ContractStats,
     /// Contract outcomes per mission giver, most contracts first. Not limited like `contracts`.
     pub contract_givers: Vec<GiverStats>,
+    /// aUEC for the whole range. With both LIVE and PTU in view this mixes two accounts: pages should show
+    /// `economy_backends` instead.
     pub economy: Economy,
+    /// aUEC per backend (LIVE, PTU), each with its own balance series and breakdown.
+    pub economy_backends: Vec<BackendEconomy>,
+    /// Every wipe the player recorded (schema v8), newest first. The page marks the ones inside the range.
+    pub wipes: Vec<crate::wipes::Wipe>,
     pub ship: Ship,
     pub foot: Foot,
     pub crime: Crime,
@@ -421,6 +437,53 @@ impl Query {
     /// The channel list as one comma-joined parameter; empty when unset or when a specific channel wins.
     pub(crate) fn list(&self) -> String {
         if self.channel.is_some() { String::new() } else { self.channels.join(",") }
+    }
+
+    /// SQL that drops `table`'s rows from before a wipe flagged `flag` (see [`crate::wipes`]); `1` when pre-wipe
+    /// rows are wanted or the database has no wipes. Needs the range end as `?2`.
+    pub(crate) fn wipe_clause(&self, table: &str, flag: &str) -> String {
+        if self.include_pre_wipe || self.no_wipes {
+            "1".to_string()
+        } else {
+            format!("NOT {}", crate::wipes::pre_wipe_sql(table, flag))
+        }
+    }
+
+    /// SQL that is true for a `table` row from before a wipe flagged `flag`, so the page can mark it when
+    /// pre-wipe rows are included; `0` otherwise. Needs the range end as `?2`.
+    pub(crate) fn pre_wipe_expr(&self, table: &str, flag: &str) -> String {
+        if self.include_pre_wipe && !self.no_wipes {
+            crate::wipes::pre_wipe_sql(table, flag)
+        } else {
+            "0".to_string()
+        }
+    }
+
+    /// SQL that is true for a `uec` event that is the first change after a wipe flagged for aUEC (so its delta is
+    /// the wipe, not play). Refers to the `events` table; needs the range end as `?2`.
+    pub(crate) fn wipe_jump_sql(&self) -> String {
+        if self.no_wipes {
+            return "0".to_string();
+        }
+        let backend = crate::wipes::backend_sql("events");
+        let other = crate::wipes::backend_sql("e2");
+        format!(
+            "EXISTS (SELECT 1 FROM wipes w WHERE w.player = events.player AND w.backend = {backend} AND w.auec = 1
+                     AND w.at_ms <= events.at_ms AND w.at_ms <= ?2
+                     AND NOT EXISTS (SELECT 1 FROM events e2 WHERE e2.kind = 'uec' AND e2.player = events.player
+                                     AND {other} = {backend} AND e2.at_ms >= w.at_ms
+                                     AND (e2.at_ms < events.at_ms OR (e2.at_ms = events.at_ms AND e2.id < events.id))))"
+        )
+    }
+
+    /// The page's event filters for `events` rows of aUEC: the usual ones, then nothing from before an aUEC wipe,
+    /// and (for a per-backend breakdown) only that backend.
+    pub(crate) fn money_filter(&self) -> String {
+        let backend = match self.backend_only {
+            Some(b) => format!("{} = '{b}'", crate::wipes::backend_sql("events")),
+            None => "1".to_string(),
+        };
+        format!("{} AND {} AND {backend}", event_filter(self), self.wipe_clause("events", "auec"))
     }
 
     /// The branch condition as SQL. The value is inlined (quotes doubled) so the numbered parameters stay as they are.
@@ -755,27 +818,26 @@ fn downsample(points: Vec<BalancePoint>) -> Vec<BalancePoint> {
         .collect()
 }
 
-fn economy(conn: &Connection, q: &Query) -> Result<Economy, String> {
-    let sql = format!(
-        "SELECT at_ms, COALESCE(value, 0), COALESCE(detail, ''), location FROM events
-         WHERE kind = 'uec' AND {} ORDER BY at_ms",
-        event_filter(q)
-    );
-    let mut stmt = conn.prepare(&sql).map_err(err)?;
-    let rows = stmt
-        .query_map(params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?))
-        })
-        .map_err(err)?;
-    let mut out = Economy::default();
-    let mut series = Vec::new();
-    for row in rows {
-        let (at_ms, delta, detail, location) = row.map_err(err)?;
-        let balance: i64 = detail.parse().unwrap_or(0);
+/// Builds an [`Economy`] from balance changes in time order.
+#[derive(Default)]
+struct EconomyAcc {
+    out: Economy,
+    series: Vec<BalancePoint>,
+}
+
+impl EconomyAcc {
+    /// A `wipe_jump` is the first change after a recorded wipe: its delta is the wipe, not play, so it only
+    /// sets the balance (and the starting balance when it is first).
+    fn push(&mut self, at_ms: i64, delta: i64, balance: i64, location: Option<String>, wipe_jump: bool) {
+        let out = &mut self.out;
         if out.start_balance.is_none() {
-            out.start_balance = Some(balance - delta);
+            out.start_balance = Some(if wipe_jump { balance } else { balance - delta });
         }
         out.end_balance = Some(balance);
+        self.series.push(BalancePoint { at_ms, balance });
+        if wipe_jump {
+            return;
+        }
         out.changes += 1;
         out.net += delta;
         let event = MoneyEvent { at_ms, delta, balance, location };
@@ -790,10 +852,71 @@ fn economy(conn: &Connection, q: &Query) -> Result<Economy, String> {
                 out.biggest_loss = Some(event);
             }
         }
-        series.push(BalancePoint { at_ms, balance });
     }
-    out.series = downsample(series);
-    Ok(out)
+
+    fn finish(mut self) -> Economy {
+        self.out.series = downsample(self.series);
+        self.out
+    }
+}
+
+/// aUEC for one backend. LIVE and PTU are separate accounts, so they are never added together here.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct BackendEconomy {
+    /// `LIVE`, `PTU`, or blank for rows recorded without a channel.
+    pub backend: String,
+    #[serde(flatten)]
+    pub economy: Economy,
+}
+
+/// The aUEC section: the whole range together, and again per backend.
+fn economy(conn: &Connection, q: &Query) -> Result<(Economy, Vec<BackendEconomy>), String> {
+    let sql = format!(
+        "SELECT at_ms, COALESCE(value, 0), COALESCE(detail, ''), location, channel, {} FROM events
+         WHERE kind = 'uec' AND {} ORDER BY at_ms, id",
+        q.wipe_jump_sql(),
+        q.money_filter()
+    );
+    let mut stmt = conn.prepare(&sql).map_err(err)?;
+    let rows = stmt
+        .query_map(params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, bool>(5)?,
+            ))
+        })
+        .map_err(err)?;
+    let mut all = EconomyAcc::default();
+    let mut by_backend: Vec<(String, EconomyAcc)> = Vec::new();
+    for row in rows {
+        let (at_ms, delta, detail, location, channel, jump) = row.map_err(err)?;
+        let balance: i64 = detail.parse().unwrap_or(0);
+        let backend = crate::wipes::backend_of(channel.as_deref()).unwrap_or_default();
+        let slot = match by_backend.iter().position(|(b, _)| b == backend) {
+            Some(i) => i,
+            None => {
+                by_backend.push((backend.to_string(), EconomyAcc::default()));
+                by_backend.len() - 1
+            }
+        };
+        by_backend[slot].1.push(at_ms, delta, balance, location.clone(), jump);
+        all.push(at_ms, delta, balance, location, jump);
+    }
+    // LIVE, PTU, then rows without a channel.
+    by_backend.sort_by_key(|(b, _)| match b.as_str() {
+        "LIVE" => 0,
+        "PTU" => 1,
+        _ => 2,
+    });
+    let backends = by_backend
+        .into_iter()
+        .map(|(backend, acc)| BackendEconomy { backend, economy: acc.finish() })
+        .collect();
+    Ok((all.finish(), backends))
 }
 
 pub(crate) fn class_label(vehicle: &str) -> (String, String) {
@@ -1096,7 +1219,7 @@ fn schema_version(conn: &Connection) -> i32 {
 pub fn summary(path: &Path, q: &Query) -> Result<Summary, String> {
     let mut out = Summary { from_ms: q.from_ms, to_ms: q.to_ms, ..Default::default() };
     let Some(conn) = open_read(path)? else { return Ok(out) };
-    let q = &Query { no_build_columns: schema_version(&conn) < 3, ..q.clone() };
+    let q = &Query { no_build_columns: schema_version(&conn) < 3, no_wipes: schema_version(&conn) < 8, ..q.clone() };
     out.recorded = true;
     out.play = Play {
         running_ms: total(&conn, q, crate::model::kind::RUNNING)?,
@@ -1117,9 +1240,20 @@ pub fn summary(path: &Path, q: &Query) -> Result<Summary, String> {
     out.contracts = contracts(&conn, q, v4, schema_version(&conn) >= 6)?;
     // Statistics added in schema v2 only exist once a recorder has upgraded the database.
     if schema_version(&conn) >= 2 {
-        out.economy = economy(&conn, q)?;
+        (out.economy, out.economy_backends) = economy(&conn, q)?;
         if schema_version(&conn) >= 6 {
             out.economy.breakdown = crate::money_query::breakdown(&conn, q)?;
+            for b in &mut out.economy_backends {
+                let only = match b.backend.as_str() {
+                    "LIVE" => crate::wipes::LIVE,
+                    "PTU" => crate::wipes::PTU,
+                    _ => continue,
+                };
+                b.economy.breakdown = crate::money_query::breakdown(&conn, &Query { backend_only: Some(only), ..q.clone() })?;
+            }
+        }
+        if !q.no_wipes {
+            out.wipes = crate::wipes::list_wipes(&conn)?;
         }
         out.ship = ship(&conn, q, v4)?;
         let locomotion = grouped(&conn, q, crate::model::kind::LOCOMOTION)?;
@@ -1828,6 +1962,51 @@ mod tests {
         let filtered = Query { branch: Some("anything".into()), ..q(0, all) };
         assert_eq!(summary(&path, &filtered).unwrap().play.running_ms, 100_000);
         assert!(identities(&path).unwrap().branches.is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_auec_wipe_resets_that_backend_only() {
+        use crate::wipes::{Wipe, record_wipe};
+        let path = temp_db("auec_wipe");
+        let conn = db::open(&path).unwrap();
+        // (channel, at_ms, delta, balance): PTU is wiped between 200 and 300; LIVE is never wiped.
+        for (channel, at, delta, balance) in [
+            ("PTU", 100, 5_000, 5_000),
+            ("PTU", 200, 1_000, 6_000),
+            ("PTU", 300, -4_000, 2_000), // the first change after the wipe: the balance reset to a fresh account
+            ("PTU", 400, 500, 2_500),
+            ("LIVE", 150, 7_000, 7_000),
+            ("LIVE", 350, -1_000, 6_000),
+        ] {
+            conn.execute(
+                "INSERT INTO events (kind, at_ms, player, channel, value, detail) VALUES ('uec', ?1, 'Pilot', ?2, ?3, ?4)",
+                params![at, channel, delta, balance.to_string()],
+            )
+            .unwrap();
+        }
+        let wipe = Wipe { id: 0, player: "Pilot".into(), backend: "PTU".into(), at_ms: 250, auec: true, rep: false, blueprints: false };
+        record_wipe(&conn, &wipe, 0).unwrap();
+        drop(conn);
+
+        let backend = |s: &Summary, name: &str| s.economy_backends.iter().find(|b| b.backend == name).unwrap().economy.clone();
+        let clamped = summary(&path, &q(0, 1_000)).unwrap();
+        let ptu = backend(&clamped, "PTU");
+        assert_eq!((ptu.changes, ptu.gained, ptu.spent), (1, 500, 0), "only the play after the wipe; the reset is not a loss");
+        assert_eq!((ptu.start_balance, ptu.end_balance), (Some(2_000), Some(2_500)));
+        let live = backend(&clamped, "LIVE");
+        assert_eq!((live.changes, live.gained, live.spent, live.start_balance), (2, 7_000, 1_000, Some(0)), "LIVE ignores a PTU wipe");
+
+        let all = summary(&path, &Query { include_pre_wipe: true, ..q(0, 1_000) }).unwrap();
+        let ptu = backend(&all, "PTU");
+        assert_eq!((ptu.changes, ptu.gained, ptu.spent, ptu.start_balance), (3, 6_500, 0, Some(0)), "history is back, but the reset still isn't a loss");
+        assert_eq!(ptu.series.len(), 4);
+        assert_eq!(backend(&all, "LIVE"), live);
+        assert_eq!(all.wipes.len(), 1);
+
+        let mut before = q(0, 249);
+        before.include_pre_wipe = false;
+        assert_eq!(backend(&summary(&path, &before).unwrap(), "PTU").changes, 2, "a range ending before the wipe is untouched");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

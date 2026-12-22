@@ -1,5 +1,6 @@
 import { useMemo } from "react";
-import type { StatsSummary } from "../lib/tauri";
+import type { StatsEconomy, StatsSummary } from "../lib/tauri";
+import { type WipeFlag, type WipeView, clampingWipe, wipesFor } from "../lib/wipes";
 import {
     balanceLine,
     formatCredits,
@@ -34,17 +35,48 @@ export const th = "py-1 pr-2 font-normal";
 /** Fuel in the game's units; the telemetry doesn't say which. */
 const fuel = (n: number) => (n >= 100 ? Math.round(n) : Math.round(n * 10) / 10).toLocaleString("en-US");
 
-export function EconomySection({ summary }: { summary: StatsSummary }) {
-    const e = summary.economy;
+/** "Since the wipe on …" when a wipe is leaving older data out of this view. */
+export function WipeNote({ summary, backend, flag, view, showBackend = false }: {
+    summary: StatsSummary;
+    backend: string;
+    flag: WipeFlag;
+    view: WipeView;
+    showBackend?: boolean;
+}) {
+    const wipe = clampingWipe(summary, wipesFor(summary, backend, flag, view), view);
+    if (!wipe) return null;
+    return (
+        <span className="text-[11px] text-amber-400" title="Turn on “Include pre-wipe data” to see earlier history">
+            {showBackend ? `${backend}: s` : "S"}ince the wipe on {formatUtcDateTime(wipe.at_ms)}
+        </span>
+    );
+}
+
+function EconomyBlock({ summary, e, backend, heading, view }: {
+    summary: StatsSummary;
+    e: StatsEconomy;
+    backend: string;
+    heading: boolean;
+    view: WipeView;
+}) {
     const line = useMemo(() => balanceLine(e.series, 600, 120), [e.series]);
     const rate = hourlyRate(e.net, summary.play.in_game_ms);
     const where = (loc: string | null) => (loc ? ` · ${loc}` : "");
+    // Wipes inside the plotted span get a marker; older ones are already left out (or shown, when asked for).
+    const first = e.series[0]?.at_ms ?? 0;
+    const span = (e.series[e.series.length - 1]?.at_ms ?? 0) - first;
+    const marks = view.includePreWipe && span > 0
+        ? wipesFor(summary, backend, "auec", view).filter((w) => w.at_ms > first && w.at_ms < first + span)
+        : [];
     return (
-        <Section
-            title="aUEC"
-            value={e.changes > 0 ? `${formatSignedCredits(e.net)} net` : undefined}
-            hint="Net flow from balance changes; the breakdown below says what they were"
-        >
+        <div className="space-y-2">
+            {(heading || backend) && (
+                <div className="flex items-baseline gap-2">
+                    <h3 className="text-[11px] uppercase tracking-wider text-slate-600">{backend || "Unknown environment"}</h3>
+                    {e.changes > 0 && <span className="text-xs text-slate-100 tabular-nums">{formatSignedCredits(e.net)} net</span>}
+                    <WipeNote summary={summary} backend={backend} flag="auec" view={view} />
+                </div>
+            )}
             {e.changes === 0 || !line ? (
                 <Empty text="No balance changes recorded in this range." />
             ) : (
@@ -91,14 +123,56 @@ export function EconomySection({ summary }: { summary: StatsSummary }) {
                                 vectorEffect="non-scaling-stroke"
                                 className="text-gold"
                             />
+                            {marks.map((w) => {
+                                const x = ((w.at_ms - first) / span) * 600;
+                                return (
+                                    <line
+                                        key={w.id}
+                                        x1={x}
+                                        x2={x}
+                                        y1={0}
+                                        y2={120}
+                                        stroke="currentColor"
+                                        strokeDasharray="4 3"
+                                        strokeWidth="1.5"
+                                        vectorEffect="non-scaling-stroke"
+                                        className="text-amber-400"
+                                    >
+                                        <title>{`Wipe · ${w.player} · ${formatUtcDateTime(w.at_ms)}`}</title>
+                                    </line>
+                                );
+                            })}
                         </svg>
                         <div className="flex justify-between text-[11px] text-slate-500 tabular-nums">
                             <span>Start {formatCredits(e.start_balance ?? 0)}</span>
                             <span>Low {formatCredits(line.min)} · High {formatCredits(line.max)}</span>
                             <span>End {formatCredits(e.end_balance ?? 0)}</span>
                         </div>
+                        {marks.length > 0 && <p className="text-[11px] text-amber-400">Dashed line: wipe</p>}
                     </div>
                 </div>
+            )}
+        </div>
+    );
+}
+
+/** aUEC per backend: LIVE and PTU are separate accounts, so each gets its own numbers, chart and wipe markers. */
+export function EconomySection({ summary, view }: { summary: StatsSummary; view: WipeView }) {
+    const backends = summary.economy_backends ?? [];
+    const multi = backends.length > 1;
+    const single = backends.length === 1 ? backends[0] : null;
+    return (
+        <Section
+            title="aUEC"
+            value={single && single.changes > 0 ? `${formatSignedCredits(single.net)} net` : undefined}
+            hint="Net flow from balance changes; the breakdown below says what they were"
+        >
+            {backends.length === 0 ? (
+                <Empty text="No balance changes recorded in this range." />
+            ) : (
+                backends.map((b) => (
+                    <EconomyBlock key={b.backend} summary={summary} e={b} backend={b.backend} heading={multi} view={view} />
+                ))
             )}
         </Section>
     );
