@@ -43,6 +43,7 @@ pub fn run() {
             commands::get_stats_summary,
             commands::get_stats_identities,
             commands::clear_stats,
+            commands::import_log_backups,
         ])
         .on_window_event(|window, event| {
             // Closing a window hides it; the app lives in the tray and keeps recording.

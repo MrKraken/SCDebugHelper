@@ -280,7 +280,7 @@ export default function StatsView() {
                         </Section>
 
                         <ContractsSection summary={summary} />
-                        <GameLogSection summary={summary} />
+                        <GameLogSection summary={summary} onImported={() => void load()} />
 
                         <EconomySection summary={summary} />
                         <MoneyBreakdownSection summary={summary} />

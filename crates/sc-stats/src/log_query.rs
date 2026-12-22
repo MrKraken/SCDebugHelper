@@ -62,6 +62,13 @@ pub struct LogMissions {
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct LogBlueprints {
+    pub total: i64,
+    /// By blueprint name, most awarded first.
+    pub items: Vec<Count>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct LogSession {
     pub at_ms: i64,
     pub build: Option<String>,
@@ -77,6 +84,8 @@ pub struct LogEventEntry {
     pub item: Option<String>,
     pub zone: Option<String>,
     pub state: Option<String>,
+    /// The game channel (`LIVE`, `PTU`, ...) the event was recorded under.
+    pub channel: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -85,6 +94,7 @@ pub struct GameLog {
     pub deaths: LogDeaths,
     pub vehicles: LogVehicles,
     pub missions: LogMissions,
+    pub blueprints: LogBlueprints,
     /// Zones entered (armistice, jurisdictions, private property), most visited first.
     pub zones: Vec<Count>,
     pub insurance_claims: i64,
@@ -179,6 +189,11 @@ fn missions(conn: &Connection, q: &Query) -> Result<LogMissions, String> {
     })
 }
 
+fn blueprints(conn: &Connection, q: &Query) -> Result<LogBlueprints, String> {
+    const BP: &str = "kind = 'blueprint_received'";
+    Ok(LogBlueprints { total: scalar(conn, q, "COUNT(*)", BP)?, items: counts(conn, q, "subject", BP)? })
+}
+
 fn sessions(conn: &Connection, q: &Query) -> Result<Vec<LogSession>, String> {
     let sql = format!(
         "SELECT at_ms, subject, state FROM log_events WHERE kind = 'session_start' AND {} ORDER BY at_ms DESC LIMIT {SESSIONS}",
@@ -195,8 +210,9 @@ fn sessions(conn: &Connection, q: &Query) -> Result<Vec<LogSession>, String> {
 
 fn recent(conn: &Connection, q: &Query) -> Result<Vec<LogEventEntry>, String> {
     let sql = format!(
-        "SELECT at_ms, kind, subject, target, item, zone, state FROM log_events
-         WHERE (kind IN ('vehicle_destroyed', 'mission_end', 'contract_accepted')
+        "SELECT at_ms, kind, subject, target, item, zone, state, channel FROM log_events
+         WHERE (kind IN ('vehicle_destroyed', 'mission_end', 'contract_accepted',
+                         'blueprint_received')
                 OR (kind = 'kill' AND (target = player OR subject = player))) AND {}
          ORDER BY at_ms DESC, id DESC LIMIT {RECENT}",
         event_filter(q)
@@ -212,6 +228,7 @@ fn recent(conn: &Connection, q: &Query) -> Result<Vec<LogEventEntry>, String> {
                 item: r.get(4)?,
                 zone: r.get(5)?,
                 state: r.get(6)?,
+                channel: r.get(7)?,
             })
         })
         .map_err(err)?;
@@ -225,6 +242,7 @@ pub(crate) fn game_log(conn: &Connection, q: &Query) -> Result<GameLog, String> 
         deaths: deaths(conn, q)?,
         vehicles: vehicles(conn, q)?,
         missions: missions(conn, q)?,
+        blueprints: blueprints(conn, q)?,
         zones: counts(conn, q, "subject", "kind = 'zone_change' AND state = 'entered'")?,
         insurance_claims: scalar(conn, q, "COUNT(*)", "kind = 'insurance_claim'")?,
         disconnects: scalar(conn, q, "COUNT(*)", "kind = 'disconnect'")?,
@@ -246,6 +264,39 @@ mod tests {
         q.to_ms = i64::MAX / 2;
         q.player = player.map(str::to_string);
         q
+    }
+
+    #[test]
+    fn blueprint_awards_are_counted_per_channel() {
+        let path = temp_db("log_blueprints");
+        let conn = db::open(&path).unwrap();
+        let line = |name: &str, t: &str| {
+            format!("<2026-12-19T{t}Z> [Notice] <SHUDEvent_OnNotification> Added notification \"Received Blueprint: {name}: \" [45] to queue. New queue size: 1, MissionId: [00000000-0000-0000-0000-000000000000], ObjectiveId: [] [Team]")
+        };
+        let mut parser = LogParser::new();
+        let record = |channel: &str, l: String, parser: &mut LogParser| {
+            let context = LogContext { player: Some("Pilot".into()), channel: Some(channel.into()), ..Default::default() };
+            for e in parser.parse_line(&l) {
+                db::record_log_event(&conn, &e, &context).unwrap();
+            }
+        };
+        record("LIVE", line("Testudo Legs", "09:00:00.000"), &mut parser);
+        record("LIVE", line("Testudo Legs", "09:05:00.000"), &mut parser);
+        record("PTU", line("Gallant Rifle", "09:06:00.000"), &mut parser);
+        drop(conn);
+
+        let read = crate::query::open_read(&path).unwrap().unwrap();
+        let all = game_log(&read, &range(Some("Pilot"))).unwrap();
+        assert_eq!(all.blueprints.total, 3);
+        assert_eq!(all.blueprints.items[0], Count { key: "Testudo Legs".into(), count: 2 });
+        assert_eq!(all.recent[0].channel.as_deref(), Some("PTU"));
+
+        let mut q = range(Some("Pilot"));
+        q.channel = Some("LIVE".into());
+        let live = game_log(&read, &q).unwrap();
+        assert_eq!(live.blueprints.total, 2);
+        assert_eq!(live.blueprints.items.len(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

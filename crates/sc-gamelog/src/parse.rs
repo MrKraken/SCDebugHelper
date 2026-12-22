@@ -54,6 +54,8 @@ pub mod kind {
     pub const CLAIM_RESULT: &str = "claim_result";
     /// A refuel request notice: `state` `accepted` or `complete`.
     pub const REFUEL_REQUEST: &str = "refuel_request";
+    /// A blueprint was awarded: `subject` the blueprint name. The notification's mission id is always nil, so no `ref_id`.
+    pub const BLUEPRINT_RECEIVED: &str = "blueprint_received";
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -410,6 +412,13 @@ fn notification(body: &str) -> Option<LogEvent> {
             subject: non_empty(title.trim().trim_end_matches(':')),
             ref_id: mission,
             detail: Some(json!({ "reputation": reputation, "blueprint": blueprint }).to_string()),
+            ..Default::default()
+        });
+    }
+    if let Some(rest) = text.strip_prefix("Received Blueprint:") {
+        return Some(LogEvent {
+            kind: kind::BLUEPRINT_RECEIVED,
+            subject: non_empty(rest.trim().trim_end_matches(':').trim()),
             ..Default::default()
         });
     }
@@ -862,5 +871,24 @@ mod tests {
         let line = "<2026-04-06T09:55:04.341Z> [Notice] <MissionEnded> Received MissionEnded push message for: mission_id 41d0a0f4-968e-414e-b20d-0ef650fee0e0 - mission_state MISSION_STATE_COMPLETED [Team]";
         assert_eq!(one(line).line_hash, one(line).line_hash);
         assert_ne!(one(line).line_hash, one(&line.replace("COMPLETED", "FAILED")).line_hash);
+    }
+
+    #[test]
+    fn blueprint_awards_are_parsed_once() {
+        let nil = "MissionId: [00000000-0000-0000-0000-000000000000], ObjectiveId: [] [Team]";
+        let award = format!("<2026-12-19T09:10:00.095Z> [Notice] <SHUDEvent_OnNotification> Added notification \"Received Blueprint: Testudo Legs Turfwar: \" [45] to queue. New queue size: 1, {nil}");
+        let events = LogParser::new().parse_line(&award);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, kind::BLUEPRINT_RECEIVED);
+        assert_eq!(events[0].subject.as_deref(), Some("Testudo Legs Turfwar"));
+        assert_eq!(events[0].ref_id, None);
+
+        let quoted = award.replace("Testudo Legs Turfwar", "BR-2 \"Purgatory Camo\" Shotgun");
+        let events = LogParser::new().parse_line(&quoted);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].subject.as_deref(), Some("BR-2 \"Purgatory Camo\" Shotgun"));
+
+        let repeat = "<2026-12-19T09:10:00.102Z> [Notice] <UpdateNotificationItem> Notification \"Received Blueprint: Testudo Legs Turfwar: \"";
+        assert!(LogParser::new().parse_line(repeat).is_empty(), "repeats are ignored");
     }
 }

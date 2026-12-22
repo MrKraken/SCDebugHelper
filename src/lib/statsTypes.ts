@@ -239,6 +239,8 @@ export interface StatsCockpit {
     metrics: { metric: string; n: number; avg: number; min: number; max: number }[];
 }
 
+export interface StatsImportResult { files: number; events: number; skipped: number }
+
 export interface StatsLogEvent {
     at_ms: number;
     kind: string;
@@ -247,6 +249,7 @@ export interface StatsLogEvent {
     item: string | null;
     zone: string | null;
     state: string | null;
+    channel: string | null;
 }
 
 /** Events parsed from the game's Game.log (schema v5). */
@@ -260,6 +263,7 @@ export interface StatsGameLog {
         ended: StatsCount[];
         contracts: { title: string; accepted: number; reputation: number }[];
     };
+    blueprints: { total: number; items: StatsCount[] };
     zones: StatsCount[];
     insurance_claims: number;
     disconnects: number;

@@ -80,6 +80,36 @@ pub async fn get_stats_identities(state: State<'_, AppState>) -> Result<sc_stats
         .map_err(|e| e.to_string())?
 }
 
+/// Reads blueprint awards from the rotated logs (`<channel folder>\LogBackups`) of the configured and default
+/// installs into the stats database. The channel is the install folder's name.
+#[tauri::command]
+pub async fn import_log_backups(state: State<'_, AppState>) -> Result<sc_stats::import::ImportResult> {
+    let settings = state.settings();
+    let path = sc_stats::resolve_db_path(&settings.stats_db_path);
+    let roots = sc_passphrase::candidate_roots(None, &settings.search_root_paths());
+    let retention = settings.stats_retention_days;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut total = sc_stats::import::ImportResult::default();
+        for root in roots {
+            let folder = root.join("LogBackups");
+            let Some(channel) = root.file_name().map(|n| n.to_string_lossy().to_ascii_uppercase()) else { continue };
+            if !folder.is_dir() {
+                continue;
+            }
+            total.add(&sc_stats::import::import_log_backups(&path, &folder, &channel, retention, now_ms())?);
+        }
+        Ok(total)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 /// Deletes recorded history. Intervals open right now are kept.
 #[tauri::command]
 pub async fn clear_stats(state: State<'_, AppState>) -> Result<()> {

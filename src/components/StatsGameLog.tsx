@@ -1,3 +1,6 @@
+import { useState } from "react";
+import { api } from "../lib/tauri";
+import { channelLabel } from "../lib/environment";
 import type { StatsCount, StatsLogEvent, StatsSummary } from "../lib/tauri";
 import { formatUtcDateTime } from "../lib/statsRange";
 import { Empty, KV, th } from "./StatsExtras";
@@ -41,6 +44,8 @@ function describe(e: StatsLogEvent): { what: string; detail: string } {
             return { what: "Vehicle lost", detail: `${tidy(e.subject ?? "?")}${e.state ? ` · ${e.state}` : ""}` };
         case "mission_end":
             return { what: "Mission", detail: e.state ?? "ended" };
+        case "blueprint_received":
+            return { what: "Blueprint", detail: `${e.subject ?? "—"}${e.channel ? ` · ${channelLabel(e.channel)}` : ""}` };
         case "contract_accepted":
             return { what: "Contract accepted", detail: e.subject ?? "—" };
         default:
@@ -48,13 +53,45 @@ function describe(e: StatsLogEvent): { what: string; detail: string } {
     }
 }
 
-export function GameLogSection({ summary }: { summary: StatsSummary }) {
+function ImportLogs({ onDone }: { onDone: () => void }) {
+    const [busy, setBusy] = useState(false);
+    const [message, setMessage] = useState<string | null>(null);
+    const run = async () => {
+        setBusy(true);
+        setMessage(null);
+        try {
+            const r = await api.importLogBackups();
+            setMessage(`${r.events} blueprint awards found in ${r.files} logs${r.skipped > 0 ? ` (${r.skipped} unreadable)` : ""}`);
+            onDone();
+        } catch (e) {
+            setMessage(`Import failed: ${e}`);
+        } finally {
+            setBusy(false);
+        }
+    };
+    return (
+        <div className="flex items-center gap-3 text-xs text-slate-500">
+            <button
+                className="rounded border border-surface-600 px-2 py-1 text-slate-300 hover:bg-surface-700 disabled:opacity-50"
+                onClick={() => void run()}
+                disabled={busy}
+                title="Read the game's LogBackups folders for blueprint awards from before recording was on"
+            >
+                {busy ? "Importing…" : "Import old logs"}
+            </button>
+            {message && <span>{message}</span>}
+        </div>
+    );
+}
+
+export function GameLogSection({ summary, onImported }: { summary: StatsSummary; onImported: () => void }) {
     const g = summary.game_log;
     const empty =
-        g.kills.total + g.deaths.total + g.vehicles.total + g.missions.accepted + g.zones.length + g.insurance_claims + g.sessions.length === 0 &&
+        g.kills.total + g.deaths.total + g.vehicles.total + g.missions.accepted + g.zones.length + g.insurance_claims + g.sessions.length + g.blueprints.total === 0 &&
         g.missions.ended.length === 0;
     return (
         <Section title="Game.log">
+            <ImportLogs onDone={onImported} />
             {empty ? (
                 <Empty text="No Game.log events recorded in this range. They are read while the game runs and recording is on." />
             ) : (
@@ -86,6 +123,10 @@ export function GameLogSection({ summary }: { summary: StatsSummary }) {
                         <div>
                             <h3 className="text-[11px] uppercase tracking-wider text-slate-600 mb-1">Missions ended</h3>
                             <CountBars items={g.missions.ended} />
+                        </div>
+                        <div>
+                            <h3 className="text-[11px] uppercase tracking-wider text-slate-600 mb-1">Blueprints received · {g.blueprints.total}</h3>
+                            <CountBars items={g.blueprints.items} />
                         </div>
                         <div>
                             <h3 className="text-[11px] uppercase tracking-wider text-slate-600 mb-1">Zones entered</h3>
