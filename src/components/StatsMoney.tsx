@@ -1,7 +1,8 @@
-import type { StatsMoneyBreakdown, StatsMoneyCategory, StatsMoneyTransaction, StatsSummary } from "../lib/tauri";
+import { api, type StatsMoneyBreakdown, type StatsMoneyCategory, type StatsMoneyTransaction, type StatsSummary } from "../lib/tauri";
 import { formatCredits, formatSignedCredits, formatUtcDateTime, lastPlace } from "../lib/statsRange";
-import { Empty, KV, th } from "./StatsExtras";
+import { Empty, KV } from "./StatsExtras";
 import { Section } from "./StatsParts";
+import { PagedTable } from "./StatsTable";
 
 const CATEGORY_LABEL: Record<StatsMoneyCategory, string> = {
     contract_payout: "Contract payouts",
@@ -38,7 +39,7 @@ function Badge({ t }: { t: StatsMoneyTransaction }) {
     );
 }
 
-function BreakdownBody({ b }: { b: StatsMoneyBreakdown }) {
+function BreakdownBody({ b, backend }: { b: StatsMoneyBreakdown; backend: string }) {
     const rrr = b.rrr;
     return (
         <>
@@ -84,35 +85,31 @@ function BreakdownBody({ b }: { b: StatsMoneyBreakdown }) {
                 </div>
             </div>
 
-            {b.transactions.length > 0 && (
-                <table className="w-full text-xs">
-                    <thead className="text-left text-slate-600">
-                        <tr>
-                            <th className={th}>When</th>
-                            <th className={th}>Change</th>
-                            <th className={th}>What</th>
-                            <th className={th}>Detail</th>
-                            <th className="py-1 font-normal">Where</th>
-                        </tr>
-                    </thead>
-                    <tbody className="text-slate-300">
-                        {b.transactions.map((t, i) => (
-                            <tr key={`${t.at_ms}-${i}`} className="border-t border-surface-700">
-                                <td className="py-1 pr-2 whitespace-nowrap">{formatUtcDateTime(t.at_ms)}</td>
-                                <td className={`py-1 pr-2 tabular-nums whitespace-nowrap ${t.delta >= 0 ? "text-green-400" : "text-red-400"}`}>
-                                    {formatSignedCredits(t.delta)}
-                                </td>
-                                <td className="py-1 pr-2 whitespace-nowrap">
-                                    {CATEGORY_LABEL[t.category] ?? t.category} <Badge t={t} />
-                                </td>
-                                <td className="py-1 pr-2">{t.label ?? (t.vehicle ? shipName(t.vehicle) : "—")}</td>
-                                <td className="py-1">{lastPlace(t.location) ?? "—"}</td>
-                            </tr>
-                        ))}
-                    </tbody>
-                </table>
-            )}
+            <TransactionsTable backend={backend} />
         </>
+    );
+}
+
+function TransactionsTable({ backend }: { backend: string }) {
+    return (
+        <PagedTable<StatsMoneyTransaction>
+            id={`auec-transactions:${backend || "all"}`}
+            title="Changes"
+            load={(q, limit) => api.getStatsMoneyTransactions(q, backend || null, limit)}
+            deps={[backend]}
+            rowKey={(t, i) => `${t.at_ms}-${i}`}
+            columns={[
+                { header: "When", cell: (t) => formatUtcDateTime(t.at_ms), className: "whitespace-nowrap" },
+                {
+                    header: "Change",
+                    cell: (t) => <span className={t.delta >= 0 ? "text-green-400" : "text-red-400"}>{formatSignedCredits(t.delta)}</span>,
+                    className: "tabular-nums whitespace-nowrap",
+                },
+                { header: "What", cell: (t) => <>{CATEGORY_LABEL[t.category] ?? t.category} <Badge t={t} /></>, className: "whitespace-nowrap" },
+                { header: "Detail", cell: (t) => t.label ?? (t.vehicle ? shipName(t.vehicle) : "—") },
+                { header: "Where", cell: (t) => lastPlace(t.location) ?? "—" },
+            ]}
+        />
     );
 }
 
@@ -127,7 +124,7 @@ export function MoneyBreakdownSection({ summary }: { summary: StatsSummary }) {
             {shown.map((e) => (
                 <div key={e.backend} className="space-y-3">
                     {shown.length > 1 && <h3 className="text-[11px] uppercase tracking-wider text-slate-600">{e.backend || "Unknown environment"}</h3>}
-                    <BreakdownBody b={e.breakdown} />
+                    <BreakdownBody b={e.breakdown} backend={e.backend} />
                 </div>
             ))}
         </Section>

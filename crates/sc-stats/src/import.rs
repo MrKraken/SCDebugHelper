@@ -101,7 +101,7 @@ mod tests {
         q.to_ms = i64::MAX / 2;
         q.channel = Some("PTU".into());
         let g = crate::log_query::game_log(&crate::query::open_read(&db_path).unwrap().unwrap(), &q).unwrap();
-        assert_eq!(g.blueprints.received.len(), 2, "duplicate files and re-imports record each award once");
+        assert_eq!(g.blueprints.total, 2, "duplicate files and re-imports record each award once");
         let none = import_log_backups(&db_path, &dir, "PTU", 1, 1_000_000_000_000_000).unwrap();
         assert_eq!(none.events, 0, "outside retention");
         let _ = std::fs::remove_dir_all(db_path.parent().unwrap());

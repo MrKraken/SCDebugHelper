@@ -7,7 +7,113 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
-const LIST_LIMIT: i64 = 500;
+/// Most rows a table on the page can ask for (its selector offers 10, 25, 50 and 100).
+pub const MAX_PAGE_ROWS: i64 = 100;
+
+/// One table's rows, trimmed to what the page asked for, and how many there were before trimming.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Page<T> {
+    pub rows: Vec<T>,
+    pub total: i64,
+}
+
+impl<T> Default for Page<T> {
+    fn default() -> Self {
+        Self { rows: Vec::new(), total: 0 }
+    }
+}
+
+pub(crate) fn clamp_rows(limit: i64) -> i64 {
+    limit.clamp(1, MAX_PAGE_ROWS)
+}
+
+/// Runs `sql` (an ordered SELECT without LIMIT) and returns its first `limit` rows and how many rows it has in all.
+pub(crate) fn paged<T, P: rusqlite::Params + Copy>(
+    conn: &Connection,
+    sql: &str,
+    args: P,
+    limit: i64,
+    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Page<T>, String> {
+    let total = conn.query_row(&format!("SELECT COUNT(*) FROM ({sql})"), args, |r| r.get(0)).map_err(err)?;
+    let mut stmt = conn.prepare(&format!("{sql} LIMIT {}", clamp_rows(limit))).map_err(err)?;
+    let rows = stmt.query_map(args, map).map_err(err)?.collect::<Result<_, _>>().map_err(err)?;
+    Ok(Page { rows, total })
+}
+
+/// The tables the page lists from the database, each fetched on its own so it can be trimmed to a chosen size.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "table", rename_all = "snake_case")]
+pub enum TableRequest {
+    /// Downed, dead and respawn events.
+    Deaths,
+    Contracts {
+        /// Only this mission giver's contracts (blank is the unnamed giver).
+        #[serde(default)]
+        giver: Option<String>,
+    },
+    Blueprints,
+    /// Kills, vehicle losses, missions and blueprint awards from Game.log.
+    GameEvents,
+    Sessions,
+    /// Contracts accepted, by title, from Game.log.
+    AcceptedContracts,
+}
+
+/// One page of the table `request` names, as JSON (the shape depends on the table).
+pub fn table_page(path: &Path, q: &Query, request: &TableRequest, limit: i64) -> Result<serde_json::Value, String> {
+    fn json<T: Serialize>(page: Result<Page<T>, String>) -> Result<serde_json::Value, String> {
+        serde_json::to_value(page?).map_err(|e| e.to_string())
+    }
+    let empty = || json(Ok(Page::<()>::default()));
+    let Some(conn) = open_read(path)? else { return empty() };
+    let version = schema_version(&conn);
+    let q = &with_schema(&conn, q);
+    match request {
+        TableRequest::Deaths => json(death_events(&conn, q, limit)),
+        TableRequest::Contracts { giver } => json(contract_list(&conn, q, giver.as_deref(), limit)),
+        // Game.log events only exist once a recorder has upgraded the database to schema v5.
+        _ if version < 5 => empty(),
+        TableRequest::Blueprints => json(crate::log_query::blueprint_list(&conn, q, limit)),
+        TableRequest::GameEvents => json(crate::log_query::recent_events(&conn, q, limit)),
+        TableRequest::Sessions => json(crate::log_query::session_list(&conn, q, limit)),
+        TableRequest::AcceptedContracts => json(crate::log_query::accepted_contracts(&conn, q, limit)),
+    }
+}
+
+/// What the ship table can be ordered by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShipSort {
+    Label,
+    #[default]
+    Seated,
+    Distance,
+    TopSpeed,
+    AvgSpeed,
+    MaxG,
+    MaxAltitude,
+    Fuel,
+}
+
+impl ShipSort {
+    fn compare(self, a: &ShipVehicle, b: &ShipVehicle) -> std::cmp::Ordering {
+        let num = |v: &ShipVehicle| match self {
+            Self::Label => 0.0,
+            Self::Seated => v.seated_ms as f64,
+            Self::Distance => v.distance_m,
+            Self::TopSpeed => v.top_speed,
+            Self::AvgSpeed => v.avg_speed,
+            Self::MaxG => v.max_g,
+            Self::MaxAltitude => v.max_altitude,
+            Self::Fuel => v.hydrogen_used + v.quantum_fuel_used,
+        };
+        match self {
+            Self::Label => a.label.to_lowercase().cmp(&b.label.to_lowercase()),
+            _ => num(a).total_cmp(&num(b)),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Query {
@@ -151,8 +257,6 @@ pub struct Deaths {
     pub downed: i64,
     pub dead: i64,
     pub respawn: i64,
-    /// Newest first.
-    pub recent: Vec<EventEntry>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -170,9 +274,8 @@ pub struct Summary {
     pub vehicles: Vec<VehicleEntry>,
     pub shards: Vec<Entry>,
     pub deaths: Deaths,
-    pub contracts: Vec<ContractEntry>,
     pub contract_stats: ContractStats,
-    /// Contract outcomes per mission giver, most contracts first. Not limited like `contracts`.
+    /// Contract outcomes per mission giver, most contracts first.
     pub contract_givers: Vec<GiverStats>,
     /// aUEC for the whole range. With both LIVE and PTU in view this mixes two accounts: pages should show
     /// `economy_backends` instead.
@@ -242,6 +345,8 @@ pub struct ShipVehicle {
     /// Fuel burned in the game's units; refuelling is not subtracted.
     pub hydrogen_used: f64,
     pub quantum_fuel_used: f64,
+    /// Time seated in this vehicle (flying or landed), from the minute samples.
+    pub seated_ms: i64,
 }
 
 impl ShipVehicle {
@@ -249,6 +354,7 @@ impl ShipVehicle {
         Self {
             class,
             label,
+            seated_ms: 0,
             top_speed: 0.0,
             avg_speed: 0.0,
             max_g: 0.0,
@@ -634,28 +740,28 @@ fn deaths(conn: &Connection, q: &Query) -> Result<Deaths, String> {
             _ => {}
         }
     }
-    let mut recent = conn
-        .prepare(&format!(
-            "SELECT kind, at_ms, player, channel, location, vehicle, shard_id, shard_name FROM events
-             WHERE kind IN ('downed', 'dead', 'respawn') AND {filter} ORDER BY at_ms DESC LIMIT {LIST_LIMIT}"
-        ))
-        .map_err(err)?;
-    let rows = recent
-        .query_map(params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], |r| {
-            Ok(EventEntry {
-                kind: r.get(0)?,
-                at_ms: r.get(1)?,
-                player: r.get(2)?,
-                channel: r.get(3)?,
-                location: r.get(4)?,
-                vehicle: r.get(5)?,
-                shard_id: r.get(6)?,
-                shard_name: r.get(7)?,
-            })
-        })
-        .map_err(err)?;
-    out.recent = rows.collect::<Result<_, _>>().map_err(err)?;
     Ok(out)
+}
+
+/// The downed, dead and respawn table, newest first.
+pub(crate) fn death_events(conn: &Connection, q: &Query, limit: i64) -> Result<Page<EventEntry>, String> {
+    let sql = format!(
+        "SELECT kind, at_ms, player, channel, location, vehicle, shard_id, shard_name FROM events
+         WHERE kind IN ('downed', 'dead', 'respawn') AND {} ORDER BY at_ms DESC, id DESC",
+        event_filter(q)
+    );
+    paged(conn, &sql, params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], limit, |r| {
+        Ok(EventEntry {
+            kind: r.get(0)?,
+            at_ms: r.get(1)?,
+            player: r.get(2)?,
+            channel: r.get(3)?,
+            location: r.get(4)?,
+            vehicle: r.get(5)?,
+            shard_id: r.get(6)?,
+            shard_name: r.get(7)?,
+        })
+    })
 }
 
 /// Contract rows seen in the range for the page's filters.
@@ -670,7 +776,14 @@ fn contract_filter(q: &Query) -> String {
     )
 }
 
-fn contracts(conn: &Connection, q: &Query, v4: bool, v6: bool) -> Result<Vec<ContractEntry>, String> {
+/// The contracts table, newest first, optionally only one mission giver's (`Some("")` is the unnamed giver).
+pub(crate) fn contract_list(
+    conn: &Connection,
+    q: &Query,
+    giver: Option<&str>,
+    limit: i64,
+) -> Result<Page<ContractEntry>, String> {
+    let (v4, v6) = (schema_version(conn) >= 4, schema_version(conn) >= 6);
     let progress = if v4 { "objectives_done, objectives_total, outcome" } else { "NULL, NULL, NULL" };
     let payout = if v6 {
         "(SELECT SUM(e.value) FROM events e WHERE e.kind = 'uec' AND e.category = 'contract_payout'
@@ -678,32 +791,27 @@ fn contracts(conn: &Connection, q: &Query, v4: bool, v6: bool) -> Result<Vec<Con
     } else {
         "NULL"
     };
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT contract_id, title, giver_name, NULLIF(player, ''), channel, first_seen_ms, last_seen_ms, {progress},
-                    {payout}
-             FROM contracts WHERE {} ORDER BY last_seen_ms DESC LIMIT {LIST_LIMIT}",
-            contract_filter(q)
-        ))
-        .map_err(err)?;
-    let rows = stmt
-        .query_map(params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], |r| {
-            Ok(ContractEntry {
-                contract_id: r.get(0)?,
-                title: r.get(1)?,
-                giver_name: r.get(2)?,
-                player: r.get(3)?,
-                channel: r.get(4)?,
-                first_seen_ms: r.get(5)?,
-                last_seen_ms: r.get(6)?,
-                objectives_completed: r.get(7)?,
-                objectives_total: r.get(8)?,
-                outcome: r.get(9)?,
-                payout: r.get(10)?,
-            })
+    let sql = format!(
+        "SELECT contract_id, title, giver_name, NULLIF(player, ''), channel, first_seen_ms, last_seen_ms, {progress},
+                {payout}
+         FROM contracts WHERE {} AND (?7 IS NULL OR giver_name = ?7) ORDER BY last_seen_ms DESC, rowid DESC",
+        contract_filter(q)
+    );
+    paged(conn, &sql, params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list(), giver], limit, |r| {
+        Ok(ContractEntry {
+            contract_id: r.get(0)?,
+            title: r.get(1)?,
+            giver_name: r.get(2)?,
+            player: r.get(3)?,
+            channel: r.get(4)?,
+            first_seen_ms: r.get(5)?,
+            last_seen_ms: r.get(6)?,
+            objectives_completed: r.get(7)?,
+            objectives_total: r.get(8)?,
+            outcome: r.get(9)?,
+            payout: r.get(10)?,
         })
-        .map_err(err)?;
-    rows.collect::<Result<_, _>>().map_err(err)
+    })
 }
 
 fn contract_stats(conn: &Connection, q: &Query) -> Result<ContractStats, String> {
@@ -934,25 +1042,60 @@ fn ship(conn: &Connection, q: &Query, v4: bool) -> Result<Ship, String> {
             _ => {}
         }
     }
+    let (mut vehicles, speed_sum, speed_n) = ship_vehicles_all(conn, q, v4)?;
+    vehicles.sort_by(|a, b| b.distance_m.total_cmp(&a.distance_m).then_with(|| a.class.cmp(&b.class)));
+    out.distance_m = vehicles.iter().map(|v| v.distance_m).sum();
+    out.top_speed = vehicles.iter().map(|v| v.top_speed).fold(0.0, f64::max);
+    out.max_g = vehicles.iter().map(|v| v.max_g).fold(0.0, f64::max);
+    out.max_altitude = vehicles.iter().map(|v| v.max_altitude).fold(0.0, f64::max);
+    out.hydrogen_used = vehicles.iter().map(|v| v.hydrogen_used).sum();
+    out.quantum_fuel_used = vehicles.iter().map(|v| v.quantum_fuel_used).sum();
+    out.avg_speed = if speed_n > 0 { speed_sum / speed_n as f64 } else { 0.0 };
+    out.vehicles = vehicles;
+    Ok(out)
+}
+
+/// The ship table: one page of vehicle classes ordered by `sort`, plus how many classes there are. Ordering happens
+/// before trimming, so ascending gives the true bottom `limit`.
+pub fn ship_vehicles(path: &Path, q: &Query, sort: ShipSort, descending: bool, limit: i64) -> Result<Page<ShipVehicle>, String> {
+    let Some(conn) = open_read(path)? else { return Ok(Page::default()) };
+    let version = schema_version(&conn);
+    if version < 2 {
+        return Ok(Page::default());
+    }
+    let q = &with_schema(&conn, q);
+    let (mut vehicles, _, _) = ship_vehicles_all(&conn, q, version >= 4)?;
+    vehicles.sort_by(|a, b| {
+        let order = sort.compare(a, b);
+        (if descending { order.reverse() } else { order }).then_with(|| a.class.cmp(&b.class))
+    });
+    let total = vehicles.len() as i64;
+    vehicles.truncate(clamp_rows(limit) as usize);
+    Ok(Page { rows: vehicles, total })
+}
+
+/// Every vehicle class with its totals (unordered), and the speed sum and count behind the overall average.
+fn ship_vehicles_all(conn: &Connection, q: &Query, v4: bool) -> Result<(Vec<ShipVehicle>, f64, i64), String> {
     let sql = format!(
-        "SELECT vehicle, SUM(distance_m), MAX(max_speed), MAX(max_g) FROM samples
+        "SELECT vehicle, SUM(distance_m), MAX(max_speed), MAX(max_g), SUM(end_ms - start_ms) FROM samples
          WHERE vehicle IS NOT NULL AND {} GROUP BY vehicle",
         sample_filter(q)
     );
     let mut stmt = conn.prepare(&sql).map_err(err)?;
     let rows = stmt
         .query_map(params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?, r.get::<_, i64>(4)?))
         })
         .map_err(err)?;
     let mut by_class: HashMap<String, ShipVehicle> = HashMap::new();
     for row in rows {
-        let (vehicle, distance, speed, g) = row.map_err(err)?;
+        let (vehicle, distance, speed, g, seated) = row.map_err(err)?;
         let (class, label) = class_label(&vehicle);
         let entry = by_class.entry(class.clone()).or_insert_with(|| ShipVehicle::new(class, label));
         entry.distance_m += distance;
         entry.top_speed = entry.top_speed.max(speed);
         entry.max_g = entry.max_g.max(g);
+        entry.seated_ms += seated;
     }
     let (mut speed_sum, mut speed_n) = (0.0, 0_i64);
     if v4 {
@@ -994,17 +1137,7 @@ fn ship(conn: &Connection, q: &Query, v4: bool) -> Result<Ship, String> {
             }
         }
     }
-    let mut vehicles: Vec<ShipVehicle> = by_class.into_values().collect();
-    vehicles.sort_by(|a, b| b.distance_m.total_cmp(&a.distance_m).then_with(|| a.class.cmp(&b.class)));
-    out.distance_m = vehicles.iter().map(|v| v.distance_m).sum();
-    out.top_speed = vehicles.iter().map(|v| v.top_speed).fold(0.0, f64::max);
-    out.max_g = vehicles.iter().map(|v| v.max_g).fold(0.0, f64::max);
-    out.max_altitude = vehicles.iter().map(|v| v.max_altitude).fold(0.0, f64::max);
-    out.hydrogen_used = vehicles.iter().map(|v| v.hydrogen_used).sum();
-    out.quantum_fuel_used = vehicles.iter().map(|v| v.quantum_fuel_used).sum();
-    out.avg_speed = if speed_n > 0 { speed_sum / speed_n as f64 } else { 0.0 };
-    out.vehicles = vehicles;
-    Ok(out)
+    Ok((by_class.into_values().collect(), speed_sum, speed_n))
 }
 
 fn survival(conn: &Connection, q: &Query) -> Result<Survival, String> {
@@ -1215,11 +1348,38 @@ fn schema_version(conn: &Connection) -> i32 {
     conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap_or(0)
 }
 
+/// The aUEC table for one backend (`LIVE` or `PTU`; `None` for all of them): the newest `limit` changes and the
+/// total number.
+pub fn money_transactions(
+    path: &Path,
+    q: &Query,
+    backend: Option<&str>,
+    limit: i64,
+) -> Result<Page<crate::money_query::Transaction>, String> {
+    let Some(conn) = open_read(path)? else { return Ok(Page::default()) };
+    if schema_version(&conn) < 6 {
+        return Ok(Page::default());
+    }
+    let backend_only = match backend {
+        None | Some("") => None,
+        Some("LIVE") => Some(crate::wipes::LIVE),
+        Some("PTU") => Some(crate::wipes::PTU),
+        Some(other) => return Err(format!("unknown backend {other}")),
+    };
+    let q = &Query { backend_only, ..with_schema(&conn, q) };
+    crate::money_query::transactions(&conn, q, limit)
+}
+
+/// The query with the flags for what this (possibly older) database lacks.
+pub(crate) fn with_schema(conn: &Connection, q: &Query) -> Query {
+    Query { no_build_columns: schema_version(conn) < 3, no_wipes: schema_version(conn) < 8, ..q.clone() }
+}
+
 /// Summarises the recorded history for a range. An empty summary when nothing was recorded yet.
 pub fn summary(path: &Path, q: &Query) -> Result<Summary, String> {
     let mut out = Summary { from_ms: q.from_ms, to_ms: q.to_ms, ..Default::default() };
     let Some(conn) = open_read(path)? else { return Ok(out) };
-    let q = &Query { no_build_columns: schema_version(&conn) < 3, no_wipes: schema_version(&conn) < 8, ..q.clone() };
+    let q = &with_schema(&conn, q);
     out.recorded = true;
     out.play = Play {
         running_ms: total(&conn, q, crate::model::kind::RUNNING)?,
@@ -1237,7 +1397,6 @@ pub fn summary(path: &Path, q: &Query) -> Result<Summary, String> {
     out.vehicles = vehicles(&conn, q)?;
     out.deaths = deaths(&conn, q)?;
     let v4 = schema_version(&conn) >= 4;
-    out.contracts = contracts(&conn, q, v4, schema_version(&conn) >= 6)?;
     // Statistics added in schema v2 only exist once a recorder has upgraded the database.
     if schema_version(&conn) >= 2 {
         (out.economy, out.economy_backends) = economy(&conn, q)?;
@@ -1313,6 +1472,16 @@ pub fn identities(path: &Path) -> Result<Identities, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn death_rows(path: &Path, q: &Query) -> Vec<EventEntry> {
+        let conn = open_read(path).unwrap().unwrap();
+        death_events(&conn, &with_schema(&conn, q), 100).unwrap().rows
+    }
+
+    fn contract_rows(path: &Path, q: &Query, giver: Option<&str>) -> Vec<ContractEntry> {
+        let conn = open_read(path).unwrap().unwrap();
+        contract_list(&conn, &with_schema(&conn, q), giver, 100).unwrap().rows
+    }
     use crate::db::{self, SqliteSink, tests::temp_db};
     use crate::model::{
         ActorObs, ContractObs, EventKind, Frame, GameObs, PerfObs, Place, ShardObs, SurvivalObs, VehicleObs, WeaponsObs,
@@ -1451,7 +1620,7 @@ mod tests {
         let path = temp_db("envs");
         environment_history(&path);
         let all = i64::MAX / 4;
-        let s = summary(&path, &q(0, all)).unwrap();
+        let s = summary(&path, &q(0, i64::MAX / 4)).unwrap();
         let ms = |k: &str| s.environments.iter().find(|e| e.key == k).map(|e| e.ms);
         assert_eq!((ms("LIVE"), ms("PTU"), ms("SANDBOX"), ms("")), (Some(100_000), Some(50_000), Some(30_000), Some(20_000)));
         assert_eq!(s.play.running_ms, 200_000);
@@ -1578,7 +1747,7 @@ mod tests {
         let path = temp_db("v2");
         v2_history(&path);
         let all = i64::MAX / 4;
-        let s = summary(&path, &q(0, all)).unwrap();
+        let s = summary(&path, &q(0, i64::MAX / 4)).unwrap();
 
         let e = &s.economy;
         assert_eq!((e.changes, e.net, e.gained, e.spent), (2, 100, 500, 400));
@@ -1592,6 +1761,14 @@ mod tests {
         assert_eq!(s.ship.distance_m, 200.0 + 200.0 + 100.0 + 100.0, "a long gap only counts for one second");
         assert!(s.ship.flying_ms > 0 && s.ship.landed_ms == 0);
         assert_eq!(s.ship.vehicles[0].label, "DRAK Clipper");
+
+        let page = ship_vehicles(&path, &q(0, all), ShipSort::Distance, true, 10).unwrap();
+        assert_eq!(page.total, s.ship.vehicles.len() as i64);
+        assert_eq!(page.rows[0].label, "DRAK Clipper");
+        assert!(page.rows[0].seated_ms > 0);
+        let bottom = ship_vehicles(&path, &q(0, all), ShipSort::Distance, false, 1).unwrap();
+        assert_eq!(bottom.rows.len(), 1);
+        assert_eq!(bottom.rows[0].class, page.rows.last().unwrap().class, "ascending gives the true bottom");
 
         assert_eq!(s.foot.locomotion[0].key, "seated");
         assert_eq!(s.foot.game_modes[0].key, "pu");
@@ -1611,7 +1788,7 @@ mod tests {
         assert_eq!((n.fps_avg, n.fps_min, n.ping_avg, n.ping_max, n.loss_max), (Some(30.0), Some(30.0), Some(50.0), 50.0, 1.0));
         assert_eq!(n.hitches, 0);
 
-        assert_eq!(s.deaths.recent.len(), 0, "balance and jump events are not in the downed and dead list");
+        assert_eq!(death_rows(&path, &q(0, i64::MAX / 4)).len(), 0, "balance and jump events are not in the downed and dead list");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -1714,7 +1891,8 @@ mod tests {
 
         assert_eq!(s.contract_stats.completed, 1);
         assert_eq!((s.contract_stats.dropped, s.contract_stats.open), (0, 0));
-        let c = &s.contracts[0];
+        let contracts = contract_rows(&path, &q(0, i64::MAX / 4), None);
+        let c = &contracts[0];
         assert_eq!((c.outcome.as_deref(), c.objectives_completed, c.objectives_total), (Some("completed"), Some(3), Some(3)));
 
         let b = &s.client[0];
@@ -1869,10 +2047,15 @@ mod tests {
         assert_eq!(s.vehicles[0].ms, 50_000);
 
         assert_eq!((s.deaths.downed, s.deaths.dead, s.deaths.respawn), (1, 1, 0));
-        assert_eq!(s.deaths.recent[0].location.as_deref(), Some("Stanton > Crusader"));
-        assert_eq!(s.deaths.recent[0].vehicle.as_deref(), Some("DRAK_Clipper_1"));
-        assert_eq!(s.contracts.len(), 1);
-        assert_eq!(s.contracts[0].giver_name, "Giver");
+        let deaths = death_rows(&path, &q(0, i64::MAX / 4));
+        assert_eq!(deaths[0].location.as_deref(), Some("Stanton > Crusader"));
+        assert_eq!(deaths[0].vehicle.as_deref(), Some("DRAK_Clipper_1"));
+        let contracts = contract_rows(&path, &q(0, i64::MAX / 4), None);
+        assert_eq!(contracts.len(), 1);
+        assert_eq!(contracts[0].giver_name, "Giver");
+        assert!(contract_rows(&path, &q(0, i64::MAX / 4), Some("Somebody else")).is_empty(), "the giver filter applies");
+        let page = table_page(&path, &q(0, i64::MAX / 4), &TableRequest::Contracts { giver: Some("Giver".into()) }, 10).unwrap();
+        assert_eq!(page["total"], 1, "the dispatcher returns the page as JSON");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -1894,7 +2077,7 @@ mod tests {
 
         let s = summary(&path, &q(base + 200_000, base + 300_000)).unwrap();
         assert_eq!(s.play, Play::default());
-        assert!(s.contracts.is_empty() && s.vehicles.is_empty() && s.locations.is_empty());
+        assert!(contract_rows(&path, &q(base + 200_000, base + 300_000), None).is_empty() && s.vehicles.is_empty() && s.locations.is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -1908,7 +2091,7 @@ mod tests {
         let ptu = Query { channel: Some("PTU".into()), ..q(0, all) };
         let s = summary(&path, &ptu).unwrap();
         assert_eq!(s.play, Play::default());
-        assert!(s.operator_modes.is_empty() && s.contracts.is_empty());
+        assert!(s.operator_modes.is_empty() && contract_rows(&path, &ptu, None).is_empty());
 
         let other = Query { player: Some("Someone".into()), ..q(0, all) };
         let s = summary(&path, &other).unwrap();
@@ -1931,15 +2114,15 @@ mod tests {
         let same = Query { branch: Some("sc-alpha-5.0.0".into()), ..q(0, all) };
         let s = summary(&path, &same).unwrap();
         assert_eq!(s.play.running_ms, 100_000);
-        assert!(!s.operator_modes.is_empty() && !s.contracts.is_empty() && s.deaths.dead == 1);
-        assert_eq!(summary(&path, &q(0, all)).unwrap().deaths.dead, 1);
+        assert!(!s.operator_modes.is_empty() && !contract_rows(&path, &same, None).is_empty() && s.deaths.dead == 1);
+        assert_eq!(summary(&path, &q(0, i64::MAX / 4)).unwrap().deaths.dead, 1);
 
         let other = Query { branch: Some("sc-alpha-4.9'; DROP TABLE intervals; --".into()), ..q(0, all) };
         let s = summary(&path, &other).unwrap();
         assert_eq!(s.play, Play::default());
-        assert!(s.operator_modes.is_empty() && s.contracts.is_empty() && s.vehicles.is_empty());
-        assert_eq!((s.deaths.dead, s.deaths.recent.len()), (0, 0));
-        assert_eq!(summary(&path, &q(0, all)).unwrap().play.running_ms, 100_000, "the table is intact");
+        assert!(s.operator_modes.is_empty() && contract_rows(&path, &other, None).is_empty() && s.vehicles.is_empty());
+        assert_eq!((s.deaths.dead, death_rows(&path, &other).len()), (0, 0));
+        assert_eq!(summary(&path, &q(0, i64::MAX / 4)).unwrap().play.running_ms, 100_000, "the table is intact");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

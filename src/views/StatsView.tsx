@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { RefreshCw } from "lucide-react";
-import { api, StatsIdentities, StatsSummary } from "../lib/tauri";
+import { api, StatsEvent, StatsIdentities, StatsQuery, StatsSummary } from "../lib/tauri";
 import {
     CustomRange,
     RangePreset,
@@ -34,6 +34,7 @@ import { MoneyBreakdownSection } from "../components/StatsMoney";
 import { WipesSection } from "../components/StatsWipes";
 import { useSettingsStore } from "../stores/settingsStore";
 import { useStatsStore } from "../stores/statsStore";
+import { PagedTable, StatsQueryContext } from "../components/StatsTable";
 import { STREAMER_BLUR, useStreamerStore } from "../stores/streamerStore";
 
 const PRESETS: { value: RangePreset; label: string }[] = [
@@ -64,6 +65,8 @@ export default function StatsView() {
     const [player, setPlayer] = useState("");
     const [includePreWipe, setIncludePreWipe] = useState(false);
     const [summary, setSummary] = useState<StatsSummary | null>(null);
+    /** The filters of the last load. A new object each time, so the paged tables refresh along with the summary. */
+    const [tableQuery, setTableQuery] = useState<StatsQuery | null>(null);
     const [identities, setIdentities] = useState<StatsIdentities | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
@@ -77,16 +80,15 @@ export default function StatsView() {
         if (!range) return;
         setLoading(true);
         try {
-            const [s, ids] = await Promise.all([
-                api.getStatsSummary({
-                    ...range,
-                    channel: channel || null,
-                    branch: branch || null,
-                    player: player || null,
-                    include_pre_wipe: includePreWipe,
-                }),
-                api.getStatsIdentities(),
-            ]);
+            const query: StatsQuery = {
+                ...range,
+                channel: channel || null,
+                branch: branch || null,
+                player: player || null,
+                include_pre_wipe: includePreWipe,
+            };
+            const [s, ids] = await Promise.all([api.getStatsSummary(query), api.getStatsIdentities()]);
+            setTableQuery(query);
             setSummary(s);
             setIdentities(ids);
             setError(null);
@@ -122,6 +124,7 @@ export default function StatsView() {
                     : "Starting…";
 
     return (
+        <StatsQueryContext.Provider value={tableQuery}>
         <div className="h-full overflow-y-auto">
             <div className="max-w-4xl mx-auto px-6 py-5 space-y-4">
                 <div className="flex flex-wrap items-center gap-2">
@@ -270,29 +273,19 @@ export default function StatsView() {
                                 <Stat label="Dead" value={String(summary.deaths.dead)} />
                                 <Stat label="Respawns" value={String(summary.deaths.respawn)} />
                             </div>
-                            {summary.deaths.recent.length > 0 && (
-                                <table className="w-full text-xs">
-                                    <thead className="text-left text-slate-600">
-                                        <tr>
-                                            <th className="py-1 pr-2 font-normal">When</th>
-                                            <th className="py-1 pr-2 font-normal">Event</th>
-                                            <th className="py-1 pr-2 font-normal">Location</th>
-                                            <th className="py-1 pr-2 font-normal">Vehicle</th>
-                                            <th className="py-1 font-normal">Shard</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody className="text-slate-300">
-                                        {summary.deaths.recent.map((e, i) => (
-                                            <tr key={`${e.at_ms}-${i}`} className="border-t border-surface-700">
-                                                <td className="py-1 pr-2 whitespace-nowrap">{formatUtcDateTime(e.at_ms)}</td>
-                                                <td className="py-1 pr-2 capitalize">{e.kind}</td>
-                                                <td className="py-1 pr-2">{e.location ?? "—"}</td>
-                                                <td className="py-1 pr-2">{e.vehicle ?? "—"}</td>
-                                                <td className="py-1">{e.shard_name || e.shard_id || "—"}</td>
-                                            </tr>
-                                        ))}
-                                    </tbody>
-                                </table>
+                            {summary.deaths.downed + summary.deaths.dead + summary.deaths.respawn > 0 && (
+                                <PagedTable<StatsEvent>
+                                    id="deaths"
+                                    load={(q, limit) => api.getStatsTable<StatsEvent>(q, { table: "deaths" }, limit)}
+                                    rowKey={(e, i) => `${e.at_ms}-${i}`}
+                                    columns={[
+                                        { header: "When", cell: (e) => formatUtcDateTime(e.at_ms), className: "whitespace-nowrap" },
+                                        { header: "Event", cell: (e) => e.kind, className: "capitalize" },
+                                        { header: "Location", cell: (e) => e.location ?? "—" },
+                                        { header: "Vehicle", cell: (e) => e.vehicle ?? "—" },
+                                        { header: "Shard", cell: (e) => e.shard_name || e.shard_id || "—" },
+                                    ]}
+                                />
                             )}
                         </Section>
 
@@ -316,5 +309,6 @@ export default function StatsView() {
                 )}
             </div>
         </div>
+        </StatsQueryContext.Provider>
     );
 }

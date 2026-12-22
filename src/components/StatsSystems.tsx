@@ -1,8 +1,9 @@
 import { useState } from "react";
-import type { StatsClientBuild, StatsContract, StatsSummary } from "../lib/tauri";
+import { api, type StatsClientBuild, type StatsContract, type StatsContractGiver, type StatsSummary } from "../lib/tauri";
 import { formatDuration, formatSignedCredits, formatUtcDateTime } from "../lib/statsRange";
-import { Empty, KV, th } from "./StatsExtras";
+import { Empty, KV } from "./StatsExtras";
 import { Bars, Section, entryBars } from "./StatsParts";
+import { LocalTable, PagedTable } from "./StatsTable";
 
 const CONDITION_LABELS: Record<string, string> = {
     hungry: "Hungry",
@@ -88,17 +89,18 @@ function outcomeLabel(c: StatsContract): string {
 }
 
 export function ContractsSection({ summary }: { summary: StatsSummary }) {
-    const { contracts, contract_stats: s, contract_givers: givers } = summary;
+    const { contract_stats: s, contract_givers: givers } = summary;
+    const total = s.completed + s.expired + s.dropped + s.abandoned + s.failed + s.open;
     const [giver, setGiver] = useState<string | null>(null);
     const selected = giver !== null && givers.some((g) => g.giver_name === giver) ? giver : null;
-    const shown = selected === null ? contracts : contracts.filter((c) => c.giver_name === selected);
     const toggle = (name: string) => setGiver(selected === name ? null : name);
+    const tone = (n: number, color: string) => (n > 0 ? color : "");
     return (
         <Section
             title="Contracts"
             hint="Completed, abandoned and failed are confirmed by Game.log when it was read; otherwise completed means every objective was done when tracking ended"
         >
-            {contracts.length === 0 ? (
+            {total === 0 ? (
                 <p className="text-xs text-slate-600">No contracts were tracked in this range.</p>
             ) : (
                 <>
@@ -120,101 +122,78 @@ export function ContractsSection({ summary }: { summary: StatsSummary }) {
                             <KV label="Total tracked" value={formatDuration(s.tracked_ms)} />
                         </div>
                     </div>
-                    {givers.length > 0 && (
-                        <div>
-                            <h3 className="text-[11px] uppercase tracking-wider text-slate-600 mb-1">By mission giver</h3>
-                            <table className="w-full text-xs">
-                                <thead className="text-left text-slate-600">
-                                    <tr>
-                                        <th className={th}>Giver</th>
-                                        <th className={th}>Contracts</th>
-                                        <th className={th}>Completed</th>
-                                        <th className={th}>Expired</th>
-                                        <th className={th}>Failed</th>
-                                        <th className={th}>Abandoned</th>
-                                        <th className={th}>Dropped</th>
-                                        <th className={th}>Open</th>
-                                        <th className={th}>Avg to finish</th>
-                                        <th className="py-1 font-normal">Payout</th>
-                                    </tr>
-                                </thead>
-                                <tbody className="text-slate-300">
-                                    {givers.map((g) => (
-                                        <tr
-                                            key={g.giver_name}
-                                            onClick={() => toggle(g.giver_name)}
-                                            title={selected === g.giver_name ? "Show every giver" : "Show only this giver's contracts"}
-                                            className={`border-t border-surface-700 cursor-pointer hover:bg-surface-800 ${selected === g.giver_name ? "bg-surface-800" : ""}`}
-                                        >
-                                            <td className="py-1 pr-2">{g.giver_name || "—"}</td>
-                                            <td className="py-1 pr-2 tabular-nums">{g.total}</td>
-                                            <td className={`py-1 pr-2 tabular-nums ${g.completed > 0 ? "text-green-400" : ""}`}>{g.completed}</td>
-                                            <td className={`py-1 pr-2 tabular-nums ${g.expired > 0 ? "text-red-400" : ""}`}>{g.expired}</td>
-                                            <td className={`py-1 pr-2 tabular-nums ${g.failed > 0 ? "text-red-400" : ""}`}>{g.failed}</td>
-                                            <td className="py-1 pr-2 tabular-nums">{g.abandoned}</td>
-                                            <td className="py-1 pr-2 tabular-nums">{g.dropped}</td>
-                                            <td className="py-1 pr-2 tabular-nums">{g.open}</td>
-                                            <td className="py-1 pr-2 tabular-nums">{g.completed > 0 ? formatDuration(g.completed_avg_ms) : "—"}</td>
-                                            <td className="py-1 tabular-nums text-green-400">
-                                                {g.payout != null ? formatSignedCredits(g.payout) : <span className="text-slate-600">—</span>}
-                                            </td>
-                                        </tr>
-                                    ))}
-                                </tbody>
-                            </table>
-                        </div>
-                    )}
+                    <LocalTable<StatsContractGiver>
+                        id="contract-givers"
+                        title="By mission giver"
+                        items={givers}
+                        rowKey={(g) => g.giver_name}
+                        onRowClick={(g) => toggle(g.giver_name)}
+                        rowTitle={(g) => (selected === g.giver_name ? "Show every giver" : "Show only this giver's contracts")}
+                        rowClass={(g) => (selected === g.giver_name ? "!bg-surface-600/50" : "")}
+                        columns={[
+                            { header: "Giver", cell: (g) => g.giver_name || "—" },
+                            { header: "Contracts", cell: (g) => g.total, className: "tabular-nums" },
+                            { header: "Completed", cell: (g) => <span className={tone(g.completed, "text-green-400")}>{g.completed}</span>, className: "tabular-nums" },
+                            { header: "Expired", cell: (g) => <span className={tone(g.expired, "text-red-400")}>{g.expired}</span>, className: "tabular-nums" },
+                            { header: "Failed", cell: (g) => <span className={tone(g.failed, "text-red-400")}>{g.failed}</span>, className: "tabular-nums" },
+                            { header: "Abandoned", cell: (g) => g.abandoned, className: "tabular-nums" },
+                            { header: "Dropped", cell: (g) => g.dropped, className: "tabular-nums" },
+                            { header: "Open", cell: (g) => g.open, className: "tabular-nums" },
+                            { header: "Avg to finish", cell: (g) => (g.completed > 0 ? formatDuration(g.completed_avg_ms) : "—"), className: "tabular-nums" },
+                            {
+                                header: "Payout",
+                                cell: (g) => (g.payout != null ? formatSignedCredits(g.payout) : <span className="text-slate-600">—</span>),
+                                className: "tabular-nums text-green-400",
+                            },
+                        ]}
+                    />
                     {selected !== null && (
                         <p className="text-xs text-slate-500">
-                            Showing {shown.length} contract{shown.length === 1 ? "" : "s"} from {selected || "an unnamed giver"}.{" "}
+                            Only contracts from {selected || "an unnamed giver"}.{" "}
                             <button type="button" className="text-sky-400 hover:underline" onClick={() => setGiver(null)}>
                                 Show all
                             </button>
                         </p>
                     )}
-                    <table className="w-full text-xs">
-                        <thead className="text-left text-slate-600">
-                            <tr>
-                                <th className={th}>Title</th>
-                                <th className={th}>Giver</th>
-                                <th className={th}>Outcome</th>
-                                <th className={th}>Objectives</th>
-                                <th className={th}>Payout</th>
-                                <th className={th}>Tracked for</th>
-                                <th className="py-1 font-normal">First tracked</th>
-                            </tr>
-                        </thead>
-                        <tbody className="text-slate-300">
-                            {shown.map((c) => (
-                                <tr key={`${c.contract_id}-${c.player ?? ""}`} className="border-t border-surface-700">
-                                    <td className="py-1 pr-2" title={c.contract_id}>{c.title || "—"}</td>
-                                    <td className="py-1 pr-2">
-                                        <button
-                                            type="button"
-                                            className="text-left hover:text-sky-400"
-                                            title="Show only this giver's contracts"
-                                            onClick={() => toggle(c.giver_name)}
-                                        >
-                                            {c.giver_name || "—"}
-                                        </button>
-                                    </td>
-                                    <td
-                                        className={`py-1 pr-2 whitespace-nowrap ${c.outcome === "completed" ? "text-green-400" : c.outcome === "expired" || c.outcome === "failed" ? "text-red-400" : ""}`}
+                    <PagedTable<StatsContract>
+                        id="contracts"
+                        load={(q, limit) => api.getStatsTable<StatsContract>(q, { table: "contracts", giver: selected }, limit)}
+                        deps={[selected]}
+                        rowKey={(c) => `${c.contract_id}-${c.player ?? ""}-${c.first_seen_ms}`}
+                        columns={[
+                            { header: "Title", cell: (c) => <span title={c.contract_id}>{c.title || "—"}</span> },
+                            {
+                                header: "Giver",
+                                cell: (c) => (
+                                    <button
+                                        type="button"
+                                        className="text-left hover:text-sky-400"
+                                        title="Show only this giver's contracts"
+                                        onClick={() => toggle(c.giver_name)}
                                     >
+                                        {c.giver_name || "—"}
+                                    </button>
+                                ),
+                            },
+                            {
+                                header: "Outcome",
+                                cell: (c) => (
+                                    <span className={c.outcome === "completed" ? "text-green-400" : c.outcome === "expired" || c.outcome === "failed" ? "text-red-400" : ""}>
                                         {outcomeLabel(c)}
-                                    </td>
-                                    <td className="py-1 pr-2 tabular-nums">
-                                        {c.objectives_total ? `${c.objectives_completed ?? 0} / ${c.objectives_total}` : "—"}
-                                    </td>
-                                    <td className="py-1 pr-2 tabular-nums text-green-400">
-                                        {c.payout != null ? formatSignedCredits(c.payout) : <span className="text-slate-600">—</span>}
-                                    </td>
-                                    <td className="py-1 pr-2 tabular-nums">{formatDuration(c.last_seen_ms - c.first_seen_ms)}</td>
-                                    <td className="py-1 whitespace-nowrap">{formatUtcDateTime(c.first_seen_ms)}</td>
-                                </tr>
-                            ))}
-                        </tbody>
-                    </table>
+                                    </span>
+                                ),
+                                className: "whitespace-nowrap",
+                            },
+                            { header: "Objectives", cell: (c) => (c.objectives_total ? `${c.objectives_completed ?? 0} / ${c.objectives_total}` : "—"), className: "tabular-nums whitespace-nowrap" },
+                            {
+                                header: "Payout",
+                                cell: (c) => (c.payout != null ? formatSignedCredits(c.payout) : <span className="text-slate-600">—</span>),
+                                className: "tabular-nums text-green-400",
+                            },
+                            { header: "Tracked for", cell: (c) => formatDuration(c.last_seen_ms - c.first_seen_ms), className: "tabular-nums whitespace-nowrap" },
+                            { header: "First tracked", cell: (c) => formatUtcDateTime(c.first_seen_ms), className: "whitespace-nowrap" },
+                        ]}
+                    />
                 </>
             )}
         </Section>
@@ -231,35 +210,26 @@ export function ClientSection({ summary }: { summary: StatsSummary }) {
             {summary.client.length === 0 ? (
                 <Empty />
             ) : (
-                <table className="w-full text-xs">
-                    <thead className="text-left text-slate-600">
-                        <tr>
-                            <th className={th}>Build</th>
-                            <th className={th}>FPS avg (low)</th>
-                            <th className={th}>Frame avg / worst</th>
-                            <th className={th}>Main / render / GPU</th>
-                            <th className="py-1 font-normal">VRAM peak</th>
-                        </tr>
-                    </thead>
-                    <tbody className="text-slate-300">
-                        {summary.client.map((b) => (
-                            <tr key={`${b.channel}-${b.branch}-${b.p4_change}`} className="border-t border-surface-700">
-                                <td className="py-1 pr-2">{buildLabel(b)}</td>
-                                <td className="py-1 pr-2 tabular-nums">
-                                    {b.fps_avg.toFixed(0)} ({b.fps_min === null ? "—" : b.fps_min.toFixed(0)})
-                                </td>
-                                <td className="py-1 pr-2 tabular-nums">{ms(b.frame_ms_avg)} / {ms(b.frame_ms_max)}</td>
-                                <td className="py-1 pr-2 tabular-nums">
-                                    {b.main_ms_avg.toFixed(1)} / {b.render_ms_avg.toFixed(1)} / {b.gpu_ms_avg.toFixed(1)} ms
-                                </td>
-                                <td className="py-1 tabular-nums">
-                                    {b.vram_max_mb.toFixed(0)}
-                                    {b.vram_budget_mb > 0 ? ` / ${b.vram_budget_mb.toFixed(0)}` : ""} MB
-                                </td>
-                            </tr>
-                        ))}
-                    </tbody>
-                </table>
+                <LocalTable<StatsClientBuild>
+                    id="client-builds"
+                    items={summary.client}
+                    rowKey={(b) => `${b.channel}-${b.branch}-${b.p4_change}`}
+                    columns={[
+                        { header: "Build", cell: buildLabel },
+                        { header: "FPS avg (low)", cell: (b) => `${b.fps_avg.toFixed(0)} (${b.fps_min === null ? "—" : b.fps_min.toFixed(0)})`, className: "tabular-nums" },
+                        { header: "Frame avg / worst", cell: (b) => `${ms(b.frame_ms_avg)} / ${ms(b.frame_ms_max)}`, className: "tabular-nums" },
+                        {
+                            header: "Main / render / GPU",
+                            cell: (b) => `${b.main_ms_avg.toFixed(1)} / ${b.render_ms_avg.toFixed(1)} / ${b.gpu_ms_avg.toFixed(1)} ms`,
+                            className: "tabular-nums",
+                        },
+                        {
+                            header: "VRAM peak",
+                            cell: (b) => `${b.vram_max_mb.toFixed(0)}${b.vram_budget_mb > 0 ? ` / ${b.vram_budget_mb.toFixed(0)}` : ""} MB`,
+                            className: "tabular-nums",
+                        },
+                    ]}
+                />
             )}
         </Section>
     );

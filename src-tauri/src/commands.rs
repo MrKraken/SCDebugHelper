@@ -72,6 +72,49 @@ pub async fn get_stats_summary(state: State<'_, AppState>, query: sc_stats::quer
         .map_err(|e| e.to_string())?
 }
 
+/// One page of the ship table, ordered by `sort` before it is trimmed to `limit` rows.
+#[tauri::command]
+pub async fn get_stats_ship_vehicles(
+    state: State<'_, AppState>,
+    query: sc_stats::query::Query,
+    sort: sc_stats::query::ShipSort,
+    descending: bool,
+    limit: i64,
+) -> Result<sc_stats::query::Page<sc_stats::query::ShipVehicle>> {
+    let path = sc_stats::resolve_db_path(&state.settings().stats_db_path);
+    tauri::async_runtime::spawn_blocking(move || sc_stats::query::ship_vehicles(&path, &query, sort, descending, limit))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// One page of a history table (downed and dead, contracts, Game.log lists), as `{ rows, total }`.
+#[tauri::command]
+pub async fn get_stats_table(
+    state: State<'_, AppState>,
+    query: sc_stats::query::Query,
+    request: sc_stats::query::TableRequest,
+    limit: i64,
+) -> Result<serde_json::Value> {
+    let path = sc_stats::resolve_db_path(&state.settings().stats_db_path);
+    tauri::async_runtime::spawn_blocking(move || sc_stats::query::table_page(&path, &query, &request, limit))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// The newest `limit` aUEC changes for one backend (`LIVE` or `PTU`).
+#[tauri::command]
+pub async fn get_stats_money_transactions(
+    state: State<'_, AppState>,
+    query: sc_stats::query::Query,
+    backend: Option<String>,
+    limit: i64,
+) -> Result<sc_stats::query::Page<sc_stats::money_query::Transaction>> {
+    let path = sc_stats::resolve_db_path(&state.settings().stats_db_path);
+    tauri::async_runtime::spawn_blocking(move || sc_stats::query::money_transactions(&path, &query, backend.as_deref(), limit))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn get_stats_identities(state: State<'_, AppState>) -> Result<sc_stats::query::Identities> {
     let path = sc_stats::resolve_db_path(&state.settings().stats_db_path);

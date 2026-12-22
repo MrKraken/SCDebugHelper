@@ -128,8 +128,29 @@ export interface StatsMoneyBreakdown {
     /** Seated losses nothing else explains: very likely repair, rearm and refuel fees (inferred). */
     rrr: { count: number; spent: number; vehicles: { class: string; label: string; count: number; spent: number }[] };
     payouts: { count: number; total: number; average: number; biggest: number };
-    /** Newest first. */
-    transactions: StatsMoneyTransaction[];
+}
+
+/** One table's rows, trimmed to the requested count, and how many there were before trimming. */
+export interface StatsPage<T> {
+    rows: T[];
+    total: number;
+}
+
+/** What the ship table can be ordered by. */
+export type StatsShipSort = "label" | "seated" | "distance" | "top_speed" | "avg_speed" | "max_g" | "max_altitude" | "fuel";
+
+export interface StatsShipVehicle {
+    class: string;
+    label: string;
+    top_speed: number;
+    avg_speed: number;
+    max_g: number;
+    distance_m: number;
+    max_altitude: number;
+    hydrogen_used: number;
+    quantum_fuel_used: number;
+    /** Time seated in the vehicle, flying or landed. */
+    seated_ms: number;
 }
 
 /** aUEC balance changes, each labelled with its likely cause where known. */
@@ -165,17 +186,8 @@ export interface StatsShip {
     /** Fuel burned in the game's units; refuelling is not subtracted. */
     hydrogen_used: number;
     quantum_fuel_used: number;
-    vehicles: {
-        class: string;
-        label: string;
-        top_speed: number;
-        avg_speed: number;
-        max_g: number;
-        distance_m: number;
-        max_altitude: number;
-        hydrogen_used: number;
-        quantum_fuel_used: number;
-    }[];
+    /** Every class, most distance first. The table itself is fetched with `getStatsShipVehicles`. */
+    vehicles: StatsShipVehicle[];
 }
 
 /** Survival conditions: time spent with each (hungry, thirsty, intoxicated, low_oxygen, no_atmosphere). */
@@ -289,16 +301,27 @@ export interface StatsGameLog {
         accepted: number;
         reputation: number;
         ended: StatsCount[];
-        contracts: { title: string; accepted: number; reputation: number }[];
     };
-    /** Newest first. */
-    blueprints: { received: StatsBlueprint[] };
+    /** Awards in the range; the table is fetched with `getStatsTable`. */
+    blueprints: { total: number };
     zones: StatsCount[];
     insurance_claims: number;
     disconnects: number;
-    sessions: { at_ms: number; build: string | null; environment: string | null }[];
-    recent: StatsLogEvent[];
+    session_count: number;
 }
+
+export interface StatsLogSession { at_ms: number; build: string | null; environment: string | null }
+
+export interface StatsAcceptedContract { title: string; accepted: number; reputation: number }
+
+/** The history tables that are fetched a page at a time with `getStatsTable`. */
+export type StatsTableRequest =
+    | { table: "deaths" }
+    | { table: "contracts"; giver?: string | null }
+    | { table: "blueprints" }
+    | { table: "game_events" }
+    | { table: "sessions" }
+    | { table: "accepted_contracts" };
 
 export interface StatsSummary {
     from_ms: number;
@@ -312,8 +335,7 @@ export interface StatsSummary {
     locations: StatsLocation[];
     vehicles: StatsVehicle[];
     shards: StatsEntry[];
-    deaths: { downed: number; dead: number; respawn: number; recent: StatsEvent[] };
-    contracts: StatsContract[];
+    deaths: { downed: number; dead: number; respawn: number };
     contract_stats: StatsContractStats;
     contract_givers: StatsContractGiver[];
     /** The whole range together; with both LIVE and PTU in view use `economy_backends` instead. */

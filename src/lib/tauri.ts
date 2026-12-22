@@ -1,6 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { StatsIdentities, StatsImportResult, StatsQuery, StatsSummary, StatsWipe } from "./statsTypes";
+import type {
+    StatsIdentities,
+    StatsImportResult,
+    StatsMoneyTransaction,
+    StatsPage,
+    StatsQuery,
+    StatsShipSort,
+    StatsShipVehicle,
+    StatsSummary,
+    StatsTableRequest,
+    StatsWipe,
+} from "./statsTypes";
 
 export * from "./statsTypes";
 
@@ -118,6 +129,12 @@ export const api = {
 
     getStatsStatus: () => invoke<StatsStatus>("get_stats_status"),
     getStatsSummary: (query: StatsQuery) => invoke<StatsSummary>("get_stats_summary", { query }),
+    getStatsShipVehicles: (query: StatsQuery, sort: StatsShipSort, descending: boolean, limit: number) =>
+        invoke<StatsPage<StatsShipVehicle>>("get_stats_ship_vehicles", { query, sort, descending, limit }),
+    getStatsTable: <T>(query: StatsQuery, request: StatsTableRequest, limit: number) =>
+        invoke<StatsPage<T>>("get_stats_table", { query, request, limit }),
+    getStatsMoneyTransactions: (query: StatsQuery, backend: string | null, limit: number) =>
+        invoke<StatsPage<StatsMoneyTransaction>>("get_stats_money_transactions", { query, backend, limit }),
     getStatsIdentities: () => invoke<StatsIdentities>("get_stats_identities"),
     importLogBackups: () => invoke<StatsImportResult>("import_log_backups"),
     recordWipe: (wipe: Omit<StatsWipe, "id">) => invoke<number>("record_wipe", { wipe: { id: 0, ...wipe } }),

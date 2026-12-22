@@ -6,6 +6,7 @@ import { formatUtcDateTime } from "../lib/statsRange";
 import { fromLocalInput, toLocalInput } from "../lib/wipes";
 import { Empty } from "./StatsExtras";
 import { Section } from "./StatsParts";
+import { LocalTable } from "./StatsTable";
 
 const fieldClass =
     "rounded bg-surface-700 border border-surface-600 px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-gold";
@@ -155,37 +156,31 @@ export function WipesSection({ summary, identities, player, onChanged }: {
             {wipes.length === 0 ? (
                 <Empty text="No wipes recorded." />
             ) : (
-                <table className="w-full text-xs">
-                    <thead className="text-left text-slate-600">
-                        <tr>
-                            <th className="py-1 pr-2 font-normal">When</th>
-                            <th className="py-1 pr-2 font-normal">Player</th>
-                            <th className="py-1 pr-2 font-normal">Backend</th>
-                            <th className="py-1 pr-2 font-normal">Wiped</th>
-                            <th className="py-1 font-normal"><span className="sr-only">Delete</span></th>
-                        </tr>
-                    </thead>
-                    <tbody className="text-slate-300">
-                        {wipes.map((w) => (
-                            <tr key={w.id} className="border-t border-surface-700">
-                                <td className="py-1 pr-2 whitespace-nowrap">{formatUtcDateTime(w.at_ms)}</td>
-                                <td className="py-1 pr-2">{w.player}</td>
-                                <td className="py-1 pr-2">{w.backend}</td>
-                                <td className="py-1 pr-2">{wipedText(w)}</td>
-                                <td className="py-1 text-right">
-                                    <button
-                                        onClick={() => void remove(w)}
-                                        className="rounded p-1 text-slate-500 hover:bg-surface-700 hover:text-red-400"
-                                        title="Delete this wipe"
-                                        aria-label={`Delete the ${w.backend} wipe of ${formatUtcDateTime(w.at_ms)}`}
-                                    >
-                                        <Trash2 size={13} />
-                                    </button>
-                                </td>
-                            </tr>
-                        ))}
-                    </tbody>
-                </table>
+                <LocalTable<StatsWipe>
+                    id="wipes"
+                    items={wipes}
+                    rowKey={(w) => String(w.id)}
+                    columns={[
+                        { header: "When", cell: (w) => formatUtcDateTime(w.at_ms), className: "whitespace-nowrap" },
+                        { header: "Player", cell: (w) => w.player },
+                        { header: "Backend", cell: (w) => w.backend },
+                        { header: "Wiped", cell: (w) => wipedText(w) },
+                        {
+                            header: <span className="sr-only">Delete</span>,
+                            className: "text-right",
+                            cell: (w) => (
+                                <button
+                                    onClick={() => void remove(w)}
+                                    className="rounded p-1 text-slate-500 hover:bg-surface-700 hover:text-red-400"
+                                    title="Delete this wipe"
+                                    aria-label={`Delete the ${w.backend} wipe of ${formatUtcDateTime(w.at_ms)}`}
+                                >
+                                    <Trash2 size={13} />
+                                </button>
+                            ),
+                        },
+                    ]}
+                />
             )}
         </Section>
     );
