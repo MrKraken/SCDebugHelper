@@ -191,6 +191,24 @@ pub async fn clear_stats(state: State<'_, AppState>) -> Result<()> {
     sc_stats::db::clear_history(&conn).map_err(|e| e.to_string())
 }
 
+// ── Updates ──────────────────────────────────────────────────────────────────
+
+/// A user-initiated check; works whether or not the startup check is enabled.
+#[tauri::command]
+pub async fn check_for_updates(app: AppHandle) -> Result<Option<crate::updater::UpdateInfo>> {
+    crate::updater::check(&app).await
+}
+
+#[tauri::command]
+pub fn get_update_info(state: State<'_, crate::updater::UpdateState>) -> Option<crate::updater::UpdateInfo> {
+    state.get()
+}
+
+#[tauri::command]
+pub fn open_release_page(app: AppHandle) -> Result<()> {
+    crate::updater::open_release_page(&app)
+}
+
 /// Used by the UI to show where the settings file lives.
 #[derive(Serialize)]
 pub struct Paths {

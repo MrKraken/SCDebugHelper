@@ -98,7 +98,21 @@ export default function SettingsView() {
     const [defaultPath, setDefaultPath] = useState("");
     const [confirmClear, setConfirmClear] = useState(false);
     const [note, setNote] = useState<string | null>(null);
+    const [updateNote, setUpdateNote] = useState<string | null>(null);
+    const [checking, setChecking] = useState(false);
     const set = (partial: Partial<Settings>) => void update(partial);
+
+    const checkNow = async () => {
+        setChecking(true);
+        setUpdateNote(null);
+        try {
+            const found = await api.checkForUpdates();
+            setUpdateNote(found ? `Version ${found.version} is available.` : "You are up to date.");
+        } catch (e) {
+            setUpdateNote(`Could not check for updates: ${String(e)}`);
+        }
+        setChecking(false);
+    };
 
     useEffect(() => {
         void api.defaultDbPath().then(setDefaultPath);
@@ -142,6 +156,41 @@ export default function SettingsView() {
                     <Toggle label="Pin the micro window above other applications" checked={settings.micro_pinned} onChange={(v) => set({ micro_pinned: v })} />
                     <Toggle label="Show the micro window" checked={settings.micro_open} onChange={(v) => set({ micro_open: v })} />
                     <Toggle label="Open this window when launched at boot" hint="Otherwise a boot launch stays in the tray. The micro window reopens if it was open." checked={settings.open_main_on_launch} onChange={(v) => set({ open_main_on_launch: v })} />
+                </Section>
+
+                <Section title="Close behaviour">
+                    <p className="text-[11px] text-slate-500">What the X button on this window does.</p>
+                    <div className="space-y-2">
+                        <label className="flex cursor-pointer items-start gap-2 text-xs">
+                            <input type="radio" name="close_behaviour" checked={settings.close_behaviour === "tray"} onChange={() => set({ close_behaviour: "tray" })} className="mt-0.5 accent-[#C49636]" />
+                            <span>
+                                <span className="text-slate-200">Minimise to Tray</span>
+                                <span className="block text-[11px] text-slate-500">The window hides; the tray runner keeps listening and recording.</span>
+                            </span>
+                        </label>
+                        <label className="flex cursor-pointer items-start gap-2 text-xs">
+                            <input type="radio" name="close_behaviour" checked={settings.close_behaviour === "quit"} onChange={() => set({ close_behaviour: "quit" })} className="mt-0.5 accent-[#C49636]" />
+                            <span>
+                                <span className="text-slate-200">Close App</span>
+                                <span className="block text-[11px] text-amber-400/80">Warning: this closes the tray runner and stops recording data if enabled.</span>
+                            </span>
+                        </label>
+                    </div>
+                </Section>
+
+                <Section title="Updates">
+                    <Toggle
+                        label="Check for updates at launch"
+                        hint="Off by default. When on, the app makes one HTTPS request to api.github.com for the latest release version. Nothing else is sent, and nothing is downloaded or installed."
+                        checked={settings.check_updates}
+                        onChange={(v) => set({ check_updates: v })}
+                    />
+                    <div className="flex items-center gap-2">
+                        <button className={buttonClass} disabled={checking} onClick={() => void checkNow()}>
+                            {checking ? "Checking…" : "Check now"}
+                        </button>
+                        {updateNote && <span className="text-[11px] text-slate-500">{updateNote}</span>}
+                    </div>
                 </Section>
 
                 <Section title="Micro window">

@@ -36,6 +36,10 @@ export interface Settings {
     micro_pinned: boolean;
     micro_open: boolean;
     open_main_on_launch: boolean;
+    /** What the main window's X does. */
+    close_behaviour: "tray" | "quit";
+    /** Opt-in: ask GitHub for the latest release at launch. */
+    check_updates: boolean;
 
     /** Main-window zoom in percent (60–200). */
     ui_scale: number;
@@ -103,6 +107,15 @@ export interface LogLine {
     text: string;
 }
 
+export interface UpdateInfo {
+    version: string;
+    url: string;
+}
+
+/** Fires after every update check; null means up to date. */
+export const onUpdateAvailable = (cb: (u: UpdateInfo | null) => void): Promise<UnlistenFn> =>
+    listen<UpdateInfo | null>("update:available", (e) => cb(e.payload));
+
 export const onTelemetryState = (cb: (s: TelemetrySnapshot) => void): Promise<UnlistenFn> =>
     listen<TelemetrySnapshot>("telemetry:state", (e) => cb(e.payload));
 export const onSettingsChanged = (cb: (s: Settings) => void): Promise<UnlistenFn> =>
@@ -140,4 +153,8 @@ export const api = {
     recordWipe: (wipe: Omit<StatsWipe, "id">) => invoke<number>("record_wipe", { wipe: { id: 0, ...wipe } }),
     deleteWipe: (id: number) => invoke<void>("delete_wipe", { id }),
     clearStats: () => invoke<void>("clear_stats"),
+
+    checkForUpdates: () => invoke<UpdateInfo | null>("check_for_updates"),
+    getUpdateInfo: () => invoke<UpdateInfo | null>("get_update_info"),
+    openReleasePage: () => invoke<void>("open_release_page"),
 };

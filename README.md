@@ -43,9 +43,10 @@ Then open the app, paste the passphrase in Settings if needed, and connect. The 
 - Settings are stored at `%APPDATA%\SCDebugHelper\settings.json`.
 - A manually entered passphrase is stored with the app settings. The passphrase is sent only to the game as the local gRPC `Authorization: Bearer <passphrase>` header and is redacted from application debug output.
 - Telemetry is not automatically pooled across players or uploaded by this app. It is single-user, local only.
+- Update checking is off by default. If you turn on **Check for updates at launch** (or press **Check now** in Settings or the tray menu), the app makes one HTTPS request to `api.github.com` for the latest release version and compares it with the installed one. Nothing about you or your game data is sent, and nothing is downloaded or installed; you are only pointed at the release page.
 - Delete the database and settings when you want to remove locally stored data. Settings also provide database retention controls.
 
-Only process the telemetry fields needed for the app feature you use. The app does not trigger Star Citizen gameplay actions, automate gameplay, change game files, or send telemetry to an external service.
+Only process the telemetry fields needed for the app feature you use. The app does not trigger Star Citizen gameplay actions, automate gameplay, change game files, or send telemetry to an external service. Apart from the optional update check above, it makes no internet connections.
 
 ## Installation
 

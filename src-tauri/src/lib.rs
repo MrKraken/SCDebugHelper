@@ -4,11 +4,13 @@ mod settings;
 mod state;
 mod telemetry;
 mod tray;
+mod updater;
 
 use tauri::{Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_window_state::StateFlags;
 
+use settings::CloseBehaviour;
 use state::{AppState, MAIN, MICRO};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -27,7 +29,9 @@ pub fn run() {
         .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(StateFlags::POSITION | StateFlags::SIZE).build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_opener::init())
         .manage(AppState::new(settings::load()))
+        .manage(updater::UpdateState::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
             commands::save_settings,
@@ -49,10 +53,20 @@ pub fn run() {
             commands::import_log_backups,
             commands::record_wipe,
             commands::delete_wipe,
+            commands::check_for_updates,
+            commands::get_update_info,
+            commands::open_release_page,
         ])
         .on_window_event(|window, event| {
             // Closing a window hides it; the app lives in the tray and keeps recording.
             if let WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                if window.label() == MAIN && app.state::<AppState>().settings().close_behaviour == CloseBehaviour::Quit {
+                    // Exits the tray runner too, which stops telemetry and recording.
+                    api.prevent_close();
+                    app.exit(0);
+                    return;
+                }
                 api.prevent_close();
                 let _ = window.hide();
                 if window.label() == MICRO {
@@ -70,6 +84,7 @@ pub fn run() {
             if !background || initial.open_main_on_launch {
                 state::show_main(&handle);
             }
+            updater::spawn_startup_check(&handle, &initial);
             if let Some(w) = app.get_webview_window(MAIN) {
                 let _ = w.set_always_on_top(initial.pinned);
             }
