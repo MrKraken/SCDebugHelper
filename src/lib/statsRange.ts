@@ -84,8 +84,11 @@ export function formatDuration(ms: number): string {
     return `${s}s`;
 }
 
-export function formatUtcDateTime(ms: number): string {
-    return `${new Date(ms).toISOString().slice(0, 19).replace("T", " ")} UTC`;
+/** One formatter for every date and time on the page, in the viewer's locale and time zone (built once: cheap). */
+const DATE_TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+export function formatDateTime(ms: number): string {
+    return DATE_TIME.format(ms);
 }
 
 export interface Bar {

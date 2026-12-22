@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Trash2 } from "lucide-react";
 import { api } from "../lib/tauri";
 import type { StatsIdentities, StatsSummary, StatsWipe } from "../lib/tauri";
-import { formatUtcDateTime } from "../lib/statsRange";
+import { formatDateTime } from "../lib/statsRange";
 import { fromLocalInput, toLocalInput } from "../lib/wipes";
 import { Empty } from "./StatsExtras";
 import { Section } from "./StatsParts";
@@ -161,7 +161,7 @@ export function WipesSection({ summary, identities, player, onChanged }: {
                     items={wipes}
                     rowKey={(w) => String(w.id)}
                     columns={[
-                        { header: "When", cell: (w) => formatUtcDateTime(w.at_ms), className: "whitespace-nowrap" },
+                        { header: "When", cell: (w) => formatDateTime(w.at_ms), className: "whitespace-nowrap" },
                         { header: "Player", cell: (w) => w.player },
                         { header: "Backend", cell: (w) => w.backend },
                         { header: "Wiped", cell: (w) => wipedText(w) },
@@ -173,7 +173,7 @@ export function WipesSection({ summary, identities, player, onChanged }: {
                                     onClick={() => void remove(w)}
                                     className="rounded p-1 text-slate-500 hover:bg-surface-700 hover:text-red-400"
                                     title="Delete this wipe"
-                                    aria-label={`Delete the ${w.backend} wipe of ${formatUtcDateTime(w.at_ms)}`}
+                                    aria-label={`Delete the ${w.backend} wipe of ${formatDateTime(w.at_ms)}`}
                                 >
                                     <Trash2 size={13} />
                                 </button>

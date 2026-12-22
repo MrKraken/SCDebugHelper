@@ -47,11 +47,14 @@ pub(crate) fn paged<T, P: rusqlite::Params + Copy>(
 pub enum TableRequest {
     /// Downed, dead and respawn events.
     Deaths,
+    /// Missions from Game.log (schema v9; tracked contracts before that).
     Contracts {
         /// Only this mission giver's contracts (blank is the unnamed giver).
         #[serde(default)]
         giver: Option<String>,
     },
+    /// Telemetry tracking stints that could not be matched to one Game.log mission (schema v9).
+    UnmatchedTracks,
     Blueprints,
     /// Kills, vehicle losses, missions and blueprint awards from Game.log.
     GameEvents,
@@ -72,6 +75,8 @@ pub fn table_page(path: &Path, q: &Query, request: &TableRequest, limit: i64) ->
     match request {
         TableRequest::Deaths => json(death_events(&conn, q, limit)),
         TableRequest::Contracts { giver } => json(contract_list(&conn, q, giver.as_deref(), limit)),
+        TableRequest::UnmatchedTracks if version < 9 => empty(),
+        TableRequest::UnmatchedTracks => json(unmatched_tracks(&conn, q, limit)),
         // Game.log events only exist once a recorder has upgraded the database to schema v5.
         _ if version < 5 => empty(),
         TableRequest::Blueprints => json(crate::log_query::blueprint_list(&conn, q, limit)),
@@ -184,24 +189,59 @@ pub struct EventEntry {
     pub shard_name: Option<String>,
 }
 
+/// One mission from Game.log (schema v9), or one tracked contract from an older database that has no missions yet.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ContractEntry {
+    /// The log's mission id; `None` for a tracked contract no mission was matched to (before schema v9).
+    pub mission_id: Option<String>,
+    pub title: String,
+    /// From the telemetry, when it tracked the mission; `None` otherwise (the log doesn't name givers).
+    pub giver_name: Option<String>,
+    pub player: Option<String>,
+    pub channel: Option<String>,
+    /// When the mission was first accepted (re-announcements after a reconnect don't move it).
+    pub accepted_ms: i64,
+    pub ended_ms: Option<i64>,
+    /// `completed`, `failed`, `expired` (the game's timer), `abandoned`, `withdrawn` (by the giver), or `lost`
+    /// (dropped by the game when the player left; see `cause`). `None` while open. Older databases also have
+    /// `dropped` (tracking stopped without a known result).
+    pub outcome: Option<String>,
+    /// For `lost`: `logout`, `shard_change`, `not_carried_over` or `no_rejoin`. `kicked_inactive` for an abandon
+    /// caused by an inactivity kick.
+    pub cause: Option<String>,
+    /// `log` (Game.log said so) or `inferred` (worked out from the player leaving); `telemetry` before schema v9.
+    pub source: Option<String>,
+    /// Open, but the player left: lost unless they are back in time and the game brings it back.
+    pub at_risk_until_ms: Option<i64>,
+    /// Objectives at the last tracked sighting; `None` when the telemetry never tracked it.
+    pub objectives_completed: Option<i64>,
+    pub objectives_total: Option<i64>,
+    /// How long the telemetry tracked it, over all its stints; `None` when never tracked.
+    pub tracked_ms: Option<i64>,
+    /// Part of the tracking came from an older recording that merged several missions, so `tracked_ms` leaves it out.
+    pub tracked_merged: bool,
+    /// aUEC paid out when the mission completed: the balance change that followed the log's mission end (schema v6).
+    pub payout: Option<i64>,
+    /// Reputation the contract advertised when accepted.
+    pub reputation: Option<i64>,
+}
+
+/// A telemetry tracking stint that is not linked to a mission.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TrackEntry {
     pub contract_id: String,
     pub title: String,
     pub giver_name: String,
     pub player: Option<String>,
     pub channel: Option<String>,
-    pub first_seen_ms: i64,
-    pub last_seen_ms: i64,
-    /// Objectives at the last sighting; `None` for contracts recorded before schema v4.
+    pub start_ms: i64,
+    pub end_ms: i64,
     pub objectives_completed: Option<i64>,
     pub objectives_total: Option<i64>,
-    /// `completed`, `expired` or `dropped`; `None` while still tracked, or when the recording ended first.
-    /// `abandoned` and `failed` come from Game.log.
-    pub outcome: Option<String>,
-    /// aUEC paid out when the mission completed: the balance change that followed the log's mission end.
-    /// `None` until Game.log and the telemetry both covered it (schema v6).
-    pub payout: Option<i64>,
+    /// `ambiguous` (several missions fit), `none` (none did), or `legacy` (recorded before schema v9).
+    pub link: Option<String>,
+    /// `merged` when an older recording merged several sightings into this row.
+    pub legacy: Option<String>,
 }
 /// Contract outcomes for one mission giver (blank when the game gave no name).
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -213,14 +253,17 @@ pub struct GiverStats {
     pub dropped: i64,
     pub abandoned: i64,
     pub failed: i64,
+    pub withdrawn: i64,
+    pub lost: i64,
     pub open: i64,
-    /// Average tracked time of completed contracts.
+    /// Average time from acceptance to completion (tracked time before schema v9).
     pub completed_avg_ms: i64,
     /// aUEC paid for the giver's completed contracts; `None` until payouts were known (schema v6).
     pub payout: Option<i64>,
 }
 
-/// `failed` and (also) `expired` are only known when Game.log said so.
+/// Mission outcomes (schema v9). `lost` is inferred from the player leaving; the others come from Game.log.
+/// `dropped` only exists in older databases, where tracked contracts stood in for missions.
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct ContractStats {
     pub completed: i64,
@@ -228,12 +271,18 @@ pub struct ContractStats {
     pub dropped: i64,
     pub abandoned: i64,
     pub failed: i64,
-    /// No outcome seen: still tracked, or the recording ended first.
+    pub withdrawn: i64,
+    pub lost: i64,
+    /// Lost, by cause (`logout`, `shard_change`, `not_carried_over`, `no_rejoin`).
+    pub lost_causes: Vec<crate::log_query::Count>,
+    /// No result yet.
     pub open: i64,
-    /// Average tracked time of completed contracts.
+    /// Average time from acceptance to completion (tracked time before schema v9).
     pub completed_avg_ms: i64,
-    /// Total time spent tracking contracts.
+    /// Total time the telemetry spent tracking contracts.
     pub tracked_ms: i64,
+    /// Tracking stints in range that no single mission was matched to.
+    pub unmatched_tracks: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -764,7 +813,7 @@ pub(crate) fn death_events(conn: &Connection, q: &Query, limit: i64) -> Result<P
     })
 }
 
-/// Contract rows seen in the range for the page's filters.
+/// Contract rows seen in the range for the page's filters (databases before schema v9).
 fn contract_filter(q: &Query) -> String {
     format!(
         "first_seen_ms < ?2 AND last_seen_ms >= ?1
@@ -776,45 +825,224 @@ fn contract_filter(q: &Query) -> String {
     )
 }
 
+/// Missions accepted before the range ends and not over before it starts, for the page's filters.
+fn mission_filter(q: &Query) -> String {
+    format!(
+        "accepted_ms < ?2 AND (ended_ms IS NULL OR ended_ms >= ?1)
+               AND (?3 IS NULL OR channel = ?3) AND (?4 IS NULL OR player = ?4)
+               AND ({}) AND ({}) AND ({})",
+        OTHER_CHANNEL.replace("{N}", "?5"),
+        LIST_CHANNEL.replace("{N}", "?6"),
+        q.branch_clause()
+    )
+}
+
+/// Tracking stints overlapping the range, for the page's filters.
+fn track_filter(q: &Query) -> String {
+    format!(
+        "start_ms < ?2 AND end_ms >= ?1
+               AND (?3 IS NULL OR channel = ?3) AND (?4 IS NULL OR player = ?4)
+               AND ({}) AND ({}) AND ({})",
+        OTHER_CHANNEL.replace("{N}", "?5"),
+        LIST_CHANNEL.replace("{N}", "?6"),
+        q.branch_clause()
+    )
+}
+
+/// Each mission in range with what the telemetry's linked stints add (giver, progress, tracked time) and its payout.
+fn missions_sql(q: &Query) -> String {
+    format!(
+        "SELECT m.mission_id, m.title,
+                COALESCE((SELECT t.giver_name FROM contract_tracks t WHERE t.mission_id = m.mission_id AND t.giver_name <> ''
+                          ORDER BY t.start_ms DESC LIMIT 1), '') AS giver,
+                m.player, m.channel, m.accepted_ms, m.ended_ms, m.outcome, m.cause, m.source, m.at_risk_until_ms,
+                (SELECT t.objectives_done FROM contract_tracks t WHERE t.mission_id = m.mission_id
+                 ORDER BY t.end_ms DESC LIMIT 1) AS done,
+                (SELECT t.objectives_total FROM contract_tracks t WHERE t.mission_id = m.mission_id
+                 ORDER BY t.end_ms DESC LIMIT 1) AS total,
+                (SELECT SUM(t.end_ms - t.start_ms) FROM contract_tracks t
+                 WHERE t.mission_id = m.mission_id AND COALESCE(t.legacy, '') <> 'merged') AS tracked,
+                EXISTS (SELECT 1 FROM contract_tracks t WHERE t.mission_id = m.mission_id AND t.legacy = 'merged') AS merged,
+                (SELECT SUM(e.value) FROM events e WHERE e.kind = 'uec' AND e.category = 'contract_payout'
+                        AND e.ref_id = m.mission_id) AS payout,
+                m.reputation
+         FROM missions m WHERE {}",
+        mission_filter(q)
+    )
+}
+
 /// The contracts table, newest first, optionally only one mission giver's (`Some("")` is the unnamed giver).
+/// Missions from Game.log from schema v9; tracked contracts in older databases.
 pub(crate) fn contract_list(
     conn: &Connection,
     q: &Query,
     giver: Option<&str>,
     limit: i64,
 ) -> Result<Page<ContractEntry>, String> {
+    let args = params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list(), giver];
+    if schema_version(conn) >= 9 {
+        let sql = format!(
+            "SELECT * FROM ({}) WHERE ?7 IS NULL OR giver = ?7 ORDER BY accepted_ms DESC, mission_id",
+            missions_sql(q)
+        );
+        return paged(conn, &sql, args, limit, |r| {
+            let outcome: Option<String> = r.get(7)?;
+            let total: Option<i64> = r.get(12)?;
+            let done: Option<i64> = r.get(11)?;
+            let giver: String = r.get(2)?;
+            Ok(ContractEntry {
+                mission_id: r.get(0)?,
+                title: r.get(1)?,
+                giver_name: (!giver.is_empty()).then_some(giver),
+                player: r.get(3)?,
+                channel: r.get(4)?,
+                accepted_ms: r.get(5)?,
+                ended_ms: r.get(6)?,
+                // A completed mission did every objective, even if tracking stopped before the last one counted.
+                objectives_completed: if outcome.as_deref() == Some("completed") { total.or(done) } else { done },
+                objectives_total: total,
+                outcome,
+                cause: r.get(8)?,
+                source: r.get(9)?,
+                at_risk_until_ms: r.get(10)?,
+                tracked_ms: r.get(13)?,
+                tracked_merged: r.get(14)?,
+                payout: r.get(15)?,
+                reputation: r.get(16)?,
+            })
+        });
+    }
     let (v4, v6) = (schema_version(conn) >= 4, schema_version(conn) >= 6);
     let progress = if v4 { "objectives_done, objectives_total, outcome" } else { "NULL, NULL, NULL" };
-    let payout = if v6 {
-        "(SELECT SUM(e.value) FROM events e WHERE e.kind = 'uec' AND e.category = 'contract_payout'
-                AND e.ref_id = contracts.mission_id)"
+    let (mission, payout) = if v6 {
+        (
+            "mission_id",
+            "(SELECT SUM(e.value) FROM events e WHERE e.kind = 'uec' AND e.category = 'contract_payout'
+                    AND e.ref_id = contracts.mission_id)",
+        )
     } else {
-        "NULL"
+        ("NULL", "NULL")
     };
     let sql = format!(
-        "SELECT contract_id, title, giver_name, NULLIF(player, ''), channel, first_seen_ms, last_seen_ms, {progress},
+        "SELECT {mission}, title, giver_name, NULLIF(player, ''), channel, first_seen_ms, last_seen_ms, {progress},
                 {payout}
          FROM contracts WHERE {} AND (?7 IS NULL OR giver_name = ?7) ORDER BY last_seen_ms DESC, rowid DESC",
         contract_filter(q)
     );
-    paged(conn, &sql, params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list(), giver], limit, |r| {
+    paged(conn, &sql, args, limit, |r| {
+        let first: i64 = r.get(5)?;
+        let last: i64 = r.get(6)?;
+        let outcome: Option<String> = r.get(9)?;
+        let giver: String = r.get(2)?;
         Ok(ContractEntry {
+            mission_id: r.get(0)?,
+            title: r.get(1)?,
+            giver_name: (!giver.is_empty()).then_some(giver),
+            player: r.get(3)?,
+            channel: r.get(4)?,
+            accepted_ms: first,
+            ended_ms: outcome.is_some().then_some(last),
+            objectives_completed: r.get(7)?,
+            objectives_total: r.get(8)?,
+            outcome,
+            cause: None,
+            source: Some("telemetry".into()),
+            at_risk_until_ms: None,
+            tracked_ms: Some(last - first),
+            tracked_merged: false,
+            payout: r.get(10)?,
+            reputation: None,
+        })
+    })
+}
+
+/// Telemetry tracking stints in range that no single mission was matched to, newest first (schema v9).
+pub(crate) fn unmatched_tracks(conn: &Connection, q: &Query, limit: i64) -> Result<Page<TrackEntry>, String> {
+    let sql = format!(
+        "SELECT contract_id, title, giver_name, player, channel, start_ms, end_ms, objectives_done, objectives_total,
+                link, legacy
+         FROM contract_tracks WHERE mission_id IS NULL AND {} ORDER BY start_ms DESC, id DESC",
+        track_filter(q)
+    );
+    paged(conn, &sql, params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], limit, |r| {
+        Ok(TrackEntry {
             contract_id: r.get(0)?,
             title: r.get(1)?,
             giver_name: r.get(2)?,
             player: r.get(3)?,
             channel: r.get(4)?,
-            first_seen_ms: r.get(5)?,
-            last_seen_ms: r.get(6)?,
+            start_ms: r.get(5)?,
+            end_ms: r.get(6)?,
             objectives_completed: r.get(7)?,
             objectives_total: r.get(8)?,
-            outcome: r.get(9)?,
-            payout: r.get(10)?,
+            link: r.get(9)?,
+            legacy: r.get(10)?,
         })
     })
 }
 
+/// Counts one outcome into the stats.
+fn count_outcome(out: &mut ContractStats, outcome: &str, count: i64, completed_ms: i64) {
+    match outcome {
+        "completed" => {
+            out.completed = count;
+            out.completed_avg_ms = if count > 0 { completed_ms / count } else { 0 };
+        }
+        "expired" => out.expired = count,
+        "dropped" => out.dropped = count,
+        "abandoned" => out.abandoned = count,
+        "failed" => out.failed = count,
+        "withdrawn" => out.withdrawn = count,
+        "lost" => out.lost = count,
+        _ => out.open += count,
+    }
+}
+
 fn contract_stats(conn: &Connection, q: &Query) -> Result<ContractStats, String> {
+    let args = params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()];
+    let mut out = ContractStats::default();
+    if schema_version(conn) >= 9 {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT COALESCE(outcome, 'open'), COUNT(*),
+                        COALESCE(SUM(CASE WHEN outcome = 'completed' THEN ended_ms - accepted_ms END), 0)
+                 FROM missions WHERE {} GROUP BY 1",
+                mission_filter(q)
+            ))
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(args, |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
+            .map_err(err)?;
+        for row in rows {
+            let (outcome, count, ms) = row.map_err(err)?;
+            count_outcome(&mut out, &outcome, count, ms);
+        }
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT COALESCE(cause, ''), COUNT(*) FROM missions WHERE outcome = 'lost' AND {}
+                 GROUP BY 1 ORDER BY COUNT(*) DESC, 1",
+                mission_filter(q)
+            ))
+            .map_err(err)?;
+        out.lost_causes = stmt
+            .query_map(args, |r| Ok(crate::log_query::Count { key: r.get(0)?, count: r.get(1)? }))
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err)?;
+        (out.tracked_ms, out.unmatched_tracks) = conn
+            .query_row(
+                &format!(
+                    "SELECT COALESCE(SUM(CASE WHEN COALESCE(legacy, '') <> 'merged' THEN end_ms - start_ms END), 0),
+                            COALESCE(SUM(mission_id IS NULL), 0)
+                     FROM contract_tracks WHERE {}",
+                    track_filter(q)
+                ),
+                args,
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(err)?;
+        return Ok(out);
+    }
     let mut stmt = conn
         .prepare(&format!(
             "SELECT COALESCE(outcome, 'open'), COUNT(*), COALESCE(SUM(last_seen_ms - first_seen_ms), 0)
@@ -823,56 +1051,49 @@ fn contract_stats(conn: &Connection, q: &Query) -> Result<ContractStats, String>
         ))
         .map_err(err)?;
     let rows = stmt
-        .query_map(params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-        })
+        .query_map(args, |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
         .map_err(err)?;
-    let mut out = ContractStats::default();
     for row in rows {
         let (outcome, count, ms) = row.map_err(err)?;
         out.tracked_ms += ms;
-        match outcome.as_str() {
-            "completed" => {
-                out.completed = count;
-                out.completed_avg_ms = if count > 0 { ms / count } else { 0 };
-            }
-            "expired" => out.expired = count,
-            "dropped" => out.dropped = count,
-            "abandoned" => out.abandoned = count,
-            "failed" => out.failed = count,
-            _ => out.open += count,
-        }
+        count_outcome(&mut out, &outcome, count, ms);
     }
     Ok(out)
 }
 
 fn contract_givers(conn: &Connection, q: &Query, v6: bool) -> Result<Vec<GiverStats>, String> {
-    let payout = if v6 {
-        "SUM(CASE WHEN outcome = 'completed' THEN
-            (SELECT SUM(e.value) FROM events e WHERE e.kind = 'uec' AND e.category = 'contract_payout'
-                    AND e.ref_id = contracts.mission_id) END)"
-    } else {
-        "NULL"
-    };
     let count = |outcome: &str| format!("COALESCE(SUM(CASE WHEN COALESCE(outcome, 'open') = '{outcome}' THEN 1 END), 0)");
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT giver_name, COUNT(*), {}, {}, {}, {}, {}, {},
+    let counts = ["completed", "expired", "dropped", "abandoned", "failed", "withdrawn", "lost", "open"]
+        .map(count)
+        .join(", ");
+    let sql = if schema_version(conn) >= 9 {
+        format!(
+            "SELECT giver, COUNT(*), {counts},
+                    COALESCE(SUM(CASE WHEN outcome = 'completed' THEN ended_ms - accepted_ms END), 0),
+                    SUM(CASE WHEN outcome = 'completed' THEN payout END)
+             FROM ({}) GROUP BY giver ORDER BY COUNT(*) DESC, giver",
+            missions_sql(q)
+        )
+    } else {
+        let payout = if v6 {
+            "SUM(CASE WHEN outcome = 'completed' THEN
+                (SELECT SUM(e.value) FROM events e WHERE e.kind = 'uec' AND e.category = 'contract_payout'
+                        AND e.ref_id = contracts.mission_id) END)"
+        } else {
+            "NULL"
+        };
+        format!(
+            "SELECT giver_name, COUNT(*), {counts},
                     COALESCE(SUM(CASE WHEN outcome = 'completed' THEN last_seen_ms - first_seen_ms END), 0), {payout}
              FROM contracts WHERE {} GROUP BY giver_name ORDER BY COUNT(*) DESC, giver_name",
-            count("completed"),
-            count("expired"),
-            count("dropped"),
-            count("abandoned"),
-            count("failed"),
-            count("open"),
             contract_filter(q)
-        ))
-        .map_err(err)?;
+        )
+    };
+    let mut stmt = conn.prepare(&sql).map_err(err)?;
     let rows = stmt
         .query_map(params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], |r| {
             let completed: i64 = r.get(2)?;
-            let completed_ms: i64 = r.get(8)?;
+            let completed_ms: i64 = r.get(10)?;
             Ok(GiverStats {
                 giver_name: r.get(0)?,
                 total: r.get(1)?,
@@ -881,9 +1102,11 @@ fn contract_givers(conn: &Connection, q: &Query, v6: bool) -> Result<Vec<GiverSt
                 dropped: r.get(4)?,
                 abandoned: r.get(5)?,
                 failed: r.get(6)?,
-                open: r.get(7)?,
+                withdrawn: r.get(7)?,
+                lost: r.get(8)?,
+                open: r.get(9)?,
                 completed_avg_ms: if completed > 0 { completed_ms / completed } else { 0 },
-                payout: r.get(9)?,
+                payout: r.get(11)?,
             })
         })
         .map_err(err)?;
@@ -1482,6 +1705,11 @@ mod tests {
         let conn = open_read(path).unwrap().unwrap();
         contract_list(&conn, &with_schema(&conn, q), giver, 100).unwrap().rows
     }
+
+    fn track_rows(path: &Path, q: &Query) -> Vec<TrackEntry> {
+        let conn = open_read(path).unwrap().unwrap();
+        unmatched_tracks(&conn, &with_schema(&conn, q), 100).unwrap().rows
+    }
     use crate::db::{self, SqliteSink, tests::temp_db};
     use crate::model::{
         ActorObs, ContractObs, EventKind, Frame, GameObs, PerfObs, Place, ShardObs, SurvivalObs, VehicleObs, WeaponsObs,
@@ -1889,11 +2117,12 @@ mod tests {
         assert!(sys.gimbals_locked_ms > 0 && sys.boost_ms > 0 && sys.staggered_fire_ms == 0);
         assert_eq!(sys.ifcs.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["ifcs_esp"]);
 
-        assert_eq!(s.contract_stats.completed, 1);
-        assert_eq!((s.contract_stats.dropped, s.contract_stats.open), (0, 0));
-        let contracts = contract_rows(&path, &q(0, i64::MAX / 4), None);
-        let c = &contracts[0];
-        assert_eq!((c.outcome.as_deref(), c.objectives_completed, c.objectives_total), (Some("completed"), Some(3), Some(3)));
+        // Without Game.log there are no missions: the tracked contract is listed as tracked, with no outcome guessed.
+        assert_eq!(s.contract_stats.completed + s.contract_stats.open, 0);
+        assert_eq!((s.contract_stats.tracked_ms, s.contract_stats.unmatched_tracks), (4_000, 1));
+        let tracks = track_rows(&path, &q(0, i64::MAX / 4));
+        assert_eq!((tracks[0].objectives_completed, tracks[0].objectives_total), (Some(3), Some(3)));
+        assert_eq!(tracks[0].link.as_deref(), None, "not linked until missions are rebuilt");
 
         let b = &s.client[0];
         assert_eq!((b.channel.as_deref(), b.branch.as_deref(), b.frames), (Some("LIVE"), Some("sc-alpha-4.5"), 5));
@@ -1902,25 +2131,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// Inserts a mission and, when `giver` is given, a tracking stint linked to it.
+    fn mission(conn: &Connection, id: &str, accepted: i64, ended: Option<i64>, outcome: Option<&str>, giver: Option<&str>) {
+        conn.execute(
+            "INSERT INTO missions (mission_id, title, accepted_ms, last_announced_ms, ended_ms, outcome, source)
+             VALUES (?1, ?1, ?2, ?2, ?3, ?4, 'log')",
+            params![id, accepted, ended, outcome],
+        )
+        .unwrap();
+        if let Some(giver) = giver {
+            conn.execute(
+                "INSERT INTO contract_tracks (contract_id, title, giver_name, start_ms, end_ms, mission_id, link)
+                 VALUES ('c', ?1, ?2, ?3, ?3 + 500, ?1, 'auto')",
+                params![id, giver, accepted],
+            )
+            .unwrap();
+        }
+    }
+
     #[test]
     fn groups_contract_outcomes_and_payouts_by_giver() {
         let path = temp_db("givers");
         let conn = db::open(&path).unwrap();
-        for (id, giver, first, last, outcome, mission) in [
-            ("a", "Giver A", 1_000_i64, 61_000_i64, Some("completed"), Some("m-a")),
-            ("b", "Giver A", 2_000, 32_000, Some("completed"), Some("m-b")),
-            ("c", "Giver A", 3_000, 4_000, Some("failed"), None),
-            ("d", "Giver B", 5_000, 6_000, Some("expired"), None),
-            ("e", "Giver B", 7_000, 8_000, None, None),
-            ("f", "", 9_000, 10_000, Some("dropped"), None),
-        ] {
-            conn.execute(
-                "INSERT INTO contracts (contract_id, title, giver_name, first_seen_ms, last_seen_ms, outcome, mission_id)
-                 VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6)",
-                params![id, giver, first, last, outcome, mission],
-            )
-            .unwrap();
-        }
+        mission(&conn, "m-a", 1_000, Some(61_000), Some("completed"), Some("Giver A"));
+        mission(&conn, "m-b", 2_000, Some(32_000), Some("completed"), Some("Giver A"));
+        mission(&conn, "m-c", 3_000, Some(4_000), Some("failed"), Some("Giver A"));
+        mission(&conn, "m-d", 5_000, Some(6_000), Some("expired"), Some("Giver B"));
+        mission(&conn, "m-e", 7_000, None, None, Some("Giver B"));
+        mission(&conn, "m-f", 9_000, Some(10_000), Some("lost"), None);
         for (mission, value) in [("m-a", 5_000_i64), ("m-b", 7_000)] {
             conn.execute(
                 "INSERT INTO events (kind, at_ms, value, category, ref_id) VALUES ('uec', 1, ?1, 'contract_payout', ?2)",
@@ -1936,10 +2174,36 @@ mod tests {
         assert_eq!((a.completed, a.failed, a.completed_avg_ms, a.payout), (2, 1, 45_000, Some(12_000)));
         let b = &givers[1];
         assert_eq!((b.expired, b.open, b.completed_avg_ms, b.payout), (1, 1, 0, None));
-        assert_eq!(givers[2].dropped, 1);
+        assert_eq!(givers[2].lost, 1, "missions the telemetry never tracked have no giver");
 
         let narrow = summary(&path, &q(0, 4_000)).unwrap().contract_givers;
         assert_eq!(narrow.iter().map(|g| (g.giver_name.as_str(), g.total)).collect::<Vec<_>>(), [("Giver A", 3)]);
+        let later = summary(&path, &q(100_000, 200_000)).unwrap().contract_givers;
+        assert_eq!(later.iter().map(|g| (g.giver_name.as_str(), g.open)).collect::<Vec<_>>(), [("Giver B", 1)], "an open mission stays in later ranges");
+        let rows = contract_rows(&path, &q(0, i64::MAX / 4), Some("Giver A"));
+        assert_eq!(rows.iter().map(|r| r.mission_id.as_deref().unwrap()).collect::<Vec<_>>(), ["m-c", "m-b", "m-a"]);
+        assert_eq!((rows[2].payout, rows[2].tracked_ms), (Some(5_000), Some(500)));
+        assert_eq!(contract_rows(&path, &q(0, i64::MAX / 4), Some("")).len(), 1, "blank is the unnamed giver");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_database_not_yet_upgraded_lists_its_tracked_contracts() {
+        let path = temp_db("v8_read");
+        let conn = db::open(&path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO contracts (contract_id, title, giver_name, first_seen_ms, last_seen_ms, outcome, mission_id)
+                 VALUES ('a', 'Haul', 'G', 1000, 61000, 'completed', 'm-a'), ('b', 'Haul', 'G', 2000, 3000, 'dropped', NULL);
+             PRAGMA user_version = 8;",
+        )
+        .unwrap();
+        drop(conn);
+        let s = summary(&path, &q(0, i64::MAX / 4)).unwrap();
+        assert_eq!((s.contract_stats.completed, s.contract_stats.dropped, s.contract_stats.tracked_ms), (1, 1, 61_000));
+        let rows = contract_rows(&path, &q(0, i64::MAX / 4), None);
+        assert_eq!(rows[0].mission_id.as_deref(), Some("m-a"));
+        assert_eq!((rows[0].source.as_deref(), rows[0].tracked_ms), (Some("telemetry"), Some(60_000)));
+        assert_eq!(rows[1].ended_ms, Some(3_000));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -1963,7 +2227,7 @@ mod tests {
         // The next recorder to open the database adds the columns back and the new sections work.
         v4_history(&path);
         let s = summary(&path, &q(0, i64::MAX / 4)).unwrap();
-        assert_eq!(s.contract_stats.completed, 1);
+        assert_eq!(s.contract_stats.tracked_ms, 4_000);
         assert!(s.ship.vehicles[0].hydrogen_used > 0.0);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -2050,11 +2314,11 @@ mod tests {
         let deaths = death_rows(&path, &q(0, i64::MAX / 4));
         assert_eq!(deaths[0].location.as_deref(), Some("Stanton > Crusader"));
         assert_eq!(deaths[0].vehicle.as_deref(), Some("DRAK_Clipper_1"));
-        let contracts = contract_rows(&path, &q(0, i64::MAX / 4), None);
-        assert_eq!(contracts.len(), 1);
-        assert_eq!(contracts[0].giver_name, "Giver");
-        assert!(contract_rows(&path, &q(0, i64::MAX / 4), Some("Somebody else")).is_empty(), "the giver filter applies");
-        let page = table_page(&path, &q(0, i64::MAX / 4), &TableRequest::Contracts { giver: Some("Giver".into()) }, 10).unwrap();
+        assert!(contract_rows(&path, &q(0, i64::MAX / 4), None).is_empty(), "no Game.log, so no missions");
+        let tracks = track_rows(&path, &q(0, i64::MAX / 4));
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].giver_name, "Giver");
+        let page = table_page(&path, &q(0, i64::MAX / 4), &TableRequest::UnmatchedTracks, 10).unwrap();
         assert_eq!(page["total"], 1, "the dispatcher returns the page as JSON");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -2077,7 +2341,7 @@ mod tests {
 
         let s = summary(&path, &q(base + 200_000, base + 300_000)).unwrap();
         assert_eq!(s.play, Play::default());
-        assert!(contract_rows(&path, &q(base + 200_000, base + 300_000), None).is_empty() && s.vehicles.is_empty() && s.locations.is_empty());
+        assert!(track_rows(&path, &q(base + 200_000, base + 300_000)).is_empty() && s.vehicles.is_empty() && s.locations.is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -2091,7 +2355,7 @@ mod tests {
         let ptu = Query { channel: Some("PTU".into()), ..q(0, all) };
         let s = summary(&path, &ptu).unwrap();
         assert_eq!(s.play, Play::default());
-        assert!(s.operator_modes.is_empty() && contract_rows(&path, &ptu, None).is_empty());
+        assert!(s.operator_modes.is_empty() && track_rows(&path, &ptu).is_empty());
 
         let other = Query { player: Some("Someone".into()), ..q(0, all) };
         let s = summary(&path, &other).unwrap();
@@ -2114,13 +2378,13 @@ mod tests {
         let same = Query { branch: Some("sc-alpha-5.0.0".into()), ..q(0, all) };
         let s = summary(&path, &same).unwrap();
         assert_eq!(s.play.running_ms, 100_000);
-        assert!(!s.operator_modes.is_empty() && !contract_rows(&path, &same, None).is_empty() && s.deaths.dead == 1);
+        assert!(!s.operator_modes.is_empty() && !track_rows(&path, &same).is_empty() && s.deaths.dead == 1);
         assert_eq!(summary(&path, &q(0, i64::MAX / 4)).unwrap().deaths.dead, 1);
 
         let other = Query { branch: Some("sc-alpha-4.9'; DROP TABLE intervals; --".into()), ..q(0, all) };
         let s = summary(&path, &other).unwrap();
         assert_eq!(s.play, Play::default());
-        assert!(s.operator_modes.is_empty() && contract_rows(&path, &other, None).is_empty() && s.vehicles.is_empty());
+        assert!(s.operator_modes.is_empty() && track_rows(&path, &other).is_empty() && s.vehicles.is_empty());
         assert_eq!((s.deaths.dead, death_rows(&path, &other).len()), (0, 0));
         assert_eq!(summary(&path, &q(0, i64::MAX / 4)).unwrap().play.running_ms, 100_000, "the table is intact");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

@@ -1,5 +1,5 @@
 import { api, type StatsMoneyBreakdown, type StatsMoneyCategory, type StatsMoneyTransaction, type StatsSummary } from "../lib/tauri";
-import { formatCredits, formatSignedCredits, formatUtcDateTime, lastPlace } from "../lib/statsRange";
+import { formatCredits, formatSignedCredits, formatDateTime, lastPlace } from "../lib/statsRange";
 import { Empty, KV } from "./StatsExtras";
 import { Section } from "./StatsParts";
 import { PagedTable } from "./StatsTable";
@@ -99,7 +99,7 @@ function TransactionsTable({ backend }: { backend: string }) {
             deps={[backend]}
             rowKey={(t, i) => `${t.at_ms}-${i}`}
             columns={[
-                { header: "When", cell: (t) => formatUtcDateTime(t.at_ms), className: "whitespace-nowrap" },
+                { header: "When", cell: (t) => formatDateTime(t.at_ms), className: "whitespace-nowrap" },
                 {
                     header: "Change",
                     cell: (t) => <span className={t.delta >= 0 ? "text-green-400" : "text-red-400"}>{formatSignedCredits(t.delta)}</span>,

@@ -10,7 +10,7 @@ import {
     formatHullLost,
     formatSignedCredits,
     formatSpeed,
-    formatUtcDateTime,
+    formatDateTime,
     hourlyRate,
 } from "../lib/statsRange";
 import { Bars, Section, TimeDonut, entryBars } from "./StatsParts";
@@ -47,7 +47,7 @@ export function WipeNote({ summary, backend, flag, view, showBackend = false }: 
     if (!wipe) return null;
     return (
         <span className="text-[11px] text-amber-400" title="Turn on “Include pre-wipe data” to see earlier history">
-            {showBackend ? `${backend}: s` : "S"}ince the wipe on {formatUtcDateTime(wipe.at_ms)}
+            {showBackend ? `${backend}: s` : "S"}ince the wipe on {formatDateTime(wipe.at_ms)}
         </span>
     );
 }
@@ -94,7 +94,7 @@ function EconomyBlock({ summary, e, backend, heading, view }: {
                             <KV
                                 label="Biggest gain"
                                 value={formatSignedCredits(e.biggest_gain.delta)}
-                                hint={`${formatUtcDateTime(e.biggest_gain.at_ms)}${where(e.biggest_gain.location)}`}
+                                hint={`${formatDateTime(e.biggest_gain.at_ms)}${where(e.biggest_gain.location)}`}
                                 tone="good"
                             />
                         )}
@@ -102,7 +102,7 @@ function EconomyBlock({ summary, e, backend, heading, view }: {
                             <KV
                                 label="Biggest loss"
                                 value={formatSignedCredits(e.biggest_loss.delta)}
-                                hint={`${formatUtcDateTime(e.biggest_loss.at_ms)}${where(e.biggest_loss.location)}`}
+                                hint={`${formatDateTime(e.biggest_loss.at_ms)}${where(e.biggest_loss.location)}`}
                                 tone="bad"
                             />
                         )}
@@ -138,7 +138,7 @@ function EconomyBlock({ summary, e, backend, heading, view }: {
                                         vectorEffect="non-scaling-stroke"
                                         className="text-amber-400"
                                     >
-                                        <title>{`Wipe · ${w.player} · ${formatUtcDateTime(w.at_ms)}`}</title>
+                                        <title>{`Wipe · ${w.player} · ${formatDateTime(w.at_ms)}`}</title>
                                     </line>
                                 );
                             })}

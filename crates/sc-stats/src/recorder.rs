@@ -89,16 +89,17 @@ impl Inner {
         }
     }
 
-    /// Settles contracts the telemetry called dropped or left open using the log's mission results, then explains
-    /// the aUEC changes (payouts, purchases, RRR fees) now that the log may have more to say about them.
+    /// Re-derives the missions from Game.log (and links the telemetry's tracking stints to them), then explains the
+    /// aUEC changes (payouts, purchases, RRR fees) now that the log may have more to say about them. Runs on every
+    /// slow tick too, because a mission can become lost just by time passing.
     fn settle_contracts(&mut self) {
         if !self.leader {
             return;
         }
-        match db::reconcile_contract_outcomes(&self.tracker.sink().conn) {
-            Ok(n) if n > 0 => log::info!("stats: settled {n} contract outcomes from Game.log"),
+        match crate::missions::rebuild(&self.tracker.sink().conn, db::now_ms()) {
+            Ok(n) if n > 0 => log::info!("stats: updated {n} missions from Game.log"),
             Ok(_) => {}
-            Err(e) => log::warn!("stats: could not settle contract outcomes: {e}"),
+            Err(e) => log::warn!("stats: could not update missions from Game.log: {e}"),
         }
         if let Err(e) = crate::money::classify_money_events(&self.tracker.sink().conn, db::now_ms()) {
             log::warn!("stats: could not classify aUEC changes: {e}");
@@ -450,6 +451,69 @@ mod tests {
         }
         assert_eq!(count(&path, "SELECT COUNT(*) FROM log_events"), 2);
         drop(passive);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn missions_come_from_game_log_and_tracked_contracts_are_linked_to_them() {
+        let path = temp_db("missions");
+        let log = path.parent().unwrap().join("Game.log");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let now = db::now_ms();
+        let stamp = |ms: i64| {
+            let secs = ms.div_euclid(1000);
+            let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+            // Civil date from days since the epoch (Howard Hinnant's algorithm).
+            let z = days + 719_468;
+            let era = z.div_euclid(146_097);
+            let doe = z - era * 146_097;
+            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let y = yoe + era * 400 + i64::from(m <= 2);
+            format!("<{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z>", rest / 3600, rest / 60 % 60, rest % 60, ms.rem_euclid(1000))
+        };
+        let accept = |ms: i64, id: &str| format!("{} [Notice] <SHUDEvent_OnNotification> Added notification \"Contract Accepted:  Ship In Distress <EM4>[300 Rep] [BP]</EM4>: \" [0] to queue. New queue size: 1, MissionId: [{id}], ObjectiveId: [] [Team]", stamp(ms));
+        std::fs::write(
+            &log,
+            format!(
+                "{} [Notice] <AccountLoginCharacterStatus_Character> Character: createdAt 1 - updatedAt 2 - geid 7 - accountId 9 - name K - state STATE_CURRENT [Team]
+{}
+{}
+",
+                stamp(now - 120_000),
+                accept(now - 60_000, "58d64f75-3d6d-47da-8296-a6e63060020e"),
+                accept(now - 30_000, "58d64f75-3d6d-47da-8296-a6e63060020e"),
+            ),
+        )
+        .unwrap();
+
+        let recorder = Recorder::start(config(&path, "app")).unwrap();
+        let tracked = Frame {
+            actor: Some(ActorObs {
+                player: "K".into(),
+                contract: Some(crate::model::ContractObs { id: "48c283cc".into(), title: "Ship In Distress [300 Rep] [BP]".into(), giver_name: "Giver".into(), ..Default::default() }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        recorder.observe(&tracked);
+        {
+            let mut inner = lock(&recorder.inner);
+            inner.follow_game_log(&log);
+            inner.ingest_log(db::now_ms());
+        }
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM missions"), 1, "the re-announcement is the same mission");
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM missions WHERE outcome IS NULL"), 1);
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM contract_tracks WHERE mission_id = '58d64f75-3d6d-47da-8296-a6e63060020e' AND link = 'auto'"),
+            1,
+            "the tracked contract is linked to its mission by title and time"
+        );
+        drop(recorder);
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM contract_tracks WHERE open = 1"), 0, "shutdown closes the stint");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

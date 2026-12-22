@@ -174,19 +174,24 @@ fn vehicles(conn: &Connection, q: &Query) -> Result<LogVehicles, String> {
     })
 }
 
+/// The game announces a mission again (same mission id) when it survives a reconnect; only the first announcement in
+/// the range is an acceptance.
+const FIRST_ACCEPT: &str = "kind = 'contract_accepted' AND (ref_id IS NULL OR id = (SELECT MIN(f.id) FROM log_events f
+     WHERE f.kind = 'contract_accepted' AND f.ref_id = log_events.ref_id AND f.at_ms >= ?1 AND f.at_ms < ?2))";
+
 fn missions(conn: &Connection, q: &Query) -> Result<LogMissions, String> {
     Ok(LogMissions {
-        accepted: scalar(conn, q, "COUNT(*)", "kind = 'contract_accepted'")?,
-        reputation: scalar(conn, q, "SUM(json_extract(detail, '$.reputation'))", "kind = 'contract_accepted'")?,
+        accepted: scalar(conn, q, "COUNT(*)", FIRST_ACCEPT)?,
+        reputation: scalar(conn, q, "SUM(json_extract(detail, '$.reputation'))", FIRST_ACCEPT)?,
         ended: counts(conn, q, "state", "kind = 'mission_end'")?,
     })
 }
 
-/// Contracts accepted, by title, most accepted first.
+/// Contracts accepted, by title, most accepted first. Re-announcements of a mission are not counted again.
 pub(crate) fn accepted_contracts(conn: &Connection, q: &Query, limit: i64) -> Result<Page<LogContract>, String> {
     let sql = format!(
         "SELECT subject, COUNT(*), COALESCE(SUM(json_extract(detail, '$.reputation')), 0) FROM log_events
-         WHERE kind = 'contract_accepted' AND subject IS NOT NULL AND {} GROUP BY subject
+         WHERE {FIRST_ACCEPT} AND subject IS NOT NULL AND {} GROUP BY subject
          ORDER BY COUNT(*) DESC, subject",
         event_filter(q)
     );

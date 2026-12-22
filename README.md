@@ -99,6 +99,8 @@ The Stats tab shows recorded history. Before it can show anything:
 
 You can filter stats by date, channel, branch, player, and wipe status. The view includes play time, locations, vehicles, events, economy, combat, travel, network data, and other game activity.
 
+**Contracts** lists every mission you accepted, read from `Game.log`, with its result. Contracts don't survive the end of a session. If you log out, change shard, or aren't back within 15 minutes of a crash or disconnect, open contracts show as **Lost**, with the reason. A contract you return to in time, and that the game brings back, stays open. Giver, objectives and tracked time are added when the telemetry tracked the contract. **Import old logs** also brings in missions from sessions that recording missed.
+
 [Screenshot placeholder: Stats tab showing a 7-day summary]
 
 ### Game.log viewer
@@ -147,6 +149,7 @@ All settings are available from the **Settings** tab.
 - The default database is `%APPDATA%\StarCitizenStats\stats.db`.
 - The database file can be changed, created, or opened from Settings.
 - History can be retained for a set number of days, or indefinitely with **0**.
+- Before an app update changes the database format, a copy of the old database is saved next to it (for example `stats.db.v8.bak`).
 - **Clear history** deletes the recorded data in the selected database after confirmation.
 - Apps that use the same database take turns recording, so one app should remain the recorder while another app runs in a passive state.
 

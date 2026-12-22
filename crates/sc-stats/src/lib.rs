@@ -7,6 +7,7 @@ pub mod db;
 pub mod import;
 pub mod cockpit_query;
 pub mod log_query;
+pub mod missions;
 pub mod model;
 pub mod money;
 pub mod money_query;

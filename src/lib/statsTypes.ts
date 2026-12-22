@@ -41,33 +41,77 @@ export interface StatsEvent {
     shard_name: string | null;
 }
 
+/** How a mission ended. `lost`: the game dropped it when the player left (see `cause`). `dropped` only appears in
+ *  databases not yet upgraded, where tracked contracts stood in for missions. */
+export type StatsMissionOutcome = "completed" | "failed" | "expired" | "abandoned" | "withdrawn" | "lost" | "dropped";
+
+/** Why a mission was lost, or (`kicked_inactive`) why it was abandoned. */
+export type StatsMissionCause = "logout" | "shard_change" | "not_carried_over" | "no_rejoin" | "kicked_inactive";
+
+/** One mission from Game.log, with what the telemetry added when it tracked it. */
 export interface StatsContract {
+    /** null for a tracked contract from a database not yet upgraded. */
+    mission_id: string | null;
+    title: string;
+    /** Only known when the telemetry tracked the mission. */
+    giver_name: string | null;
+    player: string | null;
+    channel: string | null;
+    /** First acceptance; re-announcements after a reconnect don't move it. */
+    accepted_ms: number;
+    ended_ms: number | null;
+    /** null while open. */
+    outcome: StatsMissionOutcome | null;
+    cause: StatsMissionCause | null;
+    /** `log`: Game.log said so; `inferred`: worked out from the player leaving; `telemetry`: an older database. */
+    source: "log" | "inferred" | "telemetry" | null;
+    /** Open, but the player left: lost unless they are back in time and the game brings it back. */
+    at_risk_until_ms: number | null;
+    objectives_completed: number | null;
+    objectives_total: number | null;
+    /** Time the telemetry tracked it; null when never tracked. */
+    tracked_ms: number | null;
+    /** Some tracking came from an older recording that merged several missions and is left out of `tracked_ms`. */
+    tracked_merged: boolean;
+    /** aUEC paid when the mission completed; null when not known. */
+    payout: number | null;
+    reputation: number | null;
+}
+
+/** A telemetry tracking stint no single mission was matched to. */
+export interface StatsTrack {
     contract_id: string;
     title: string;
     giver_name: string;
     player: string | null;
     channel: string | null;
-    first_seen_ms: number;
-    last_seen_ms: number;
-    /** Objectives at the last sighting; null for contracts recorded before schema v4. */
+    start_ms: number;
+    end_ms: number;
     objectives_completed: number | null;
     objectives_total: number | null;
-    /** null while still tracked, or when the recording ended first. */
-    outcome: "completed" | "expired" | "dropped" | "abandoned" | "failed" | null;
-    /** aUEC paid when the mission completed (schema v6); null when not known. */
-    payout: number | null;
+    /** `ambiguous`: several missions fit; `none`: none did; `legacy`: recorded before missions existed. */
+    link: "ambiguous" | "none" | "legacy" | null;
+    /** `merged`: an older recording merged several sightings into this row. */
+    legacy: "legacy" | "merged" | null;
 }
 
-/** Outcomes of the contracts tracked in the range; `dropped` includes switching to another contract. */
+/** Mission outcomes in the range. `lost` is inferred from the player leaving; the others come from Game.log. */
 export interface StatsContractStats {
     completed: number;
     expired: number;
     dropped: number;
     abandoned: number;
     failed: number;
+    withdrawn: number;
+    lost: number;
+    lost_causes: { key: string; count: number }[];
     open: number;
+    /** Average time from acceptance to completion. */
     completed_avg_ms: number;
+    /** Time the telemetry spent tracking contracts. */
     tracked_ms: number;
+    /** Tracking stints in range that no single mission was matched to. */
+    unmatched_tracks: number;
 }
 
 /** Contract outcomes for one mission giver (blank name = the game gave none). */
@@ -79,6 +123,8 @@ export interface StatsContractGiver {
     dropped: number;
     abandoned: number;
     failed: number;
+    withdrawn: number;
+    lost: number;
     open: number;
     completed_avg_ms: number;
     /** aUEC paid for completed contracts (schema v6); null when not known. */
@@ -270,7 +316,7 @@ export interface StatsCockpit {
     metrics: { metric: string; n: number; avg: number; min: number; max: number }[];
 }
 
-export interface StatsImportResult { files: number; events: number; skipped: number }
+export interface StatsImportResult { files: number; events: number; missions: number; skipped: number }
 
 export interface StatsLogEvent {
     at_ms: number;
@@ -318,6 +364,7 @@ export interface StatsAcceptedContract { title: string; accepted: number; reputa
 export type StatsTableRequest =
     | { table: "deaths" }
     | { table: "contracts"; giver?: string | null }
+    | { table: "unmatched_tracks" }
     | { table: "blueprints" }
     | { table: "game_events" }
     | { table: "sessions" }

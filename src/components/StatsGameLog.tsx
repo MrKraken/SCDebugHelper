@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api } from "../lib/tauri";
 import { channelLabel } from "../lib/environment";
 import type { StatsAcceptedContract, StatsBlueprint, StatsCount, StatsLogEvent, StatsLogSession, StatsSummary } from "../lib/tauri";
-import { formatUtcDateTime } from "../lib/statsRange";
+import { formatDateTime } from "../lib/statsRange";
 import { Empty, KV, WipeNote } from "./StatsExtras";
 import type { WipeView } from "../lib/wipes";
 import { Section, Stat } from "./StatsParts";
@@ -84,7 +84,7 @@ function BlueprintList({ summary, view }: { summary: StatsSummary; view: WipeVie
                             </>
                         ),
                     },
-                    { header: "Received", cell: (b) => formatUtcDateTime(b.at_ms), className: "whitespace-nowrap" },
+                    { header: "Received", cell: (b) => formatDateTime(b.at_ms), className: "whitespace-nowrap" },
                     { header: "Environment", cell: (b) => channelLabel(b.channel) },
                 ]}
             />
@@ -100,7 +100,7 @@ function ImportLogs({ onDone }: { onDone: () => void }) {
         setMessage(null);
         try {
             const r = await api.importLogBackups();
-            setMessage(`${r.events} blueprint awards found in ${r.files} logs${r.skipped > 0 ? ` (${r.skipped} unreadable)` : ""}`);
+            setMessage(`${r.events} blueprint awards and ${r.missions} missions found in ${r.files} logs${r.skipped > 0 ? ` (${r.skipped} unreadable)` : ""}`);
             onDone();
         } catch (e) {
             setMessage(`Import failed: ${e}`);
@@ -114,7 +114,7 @@ function ImportLogs({ onDone }: { onDone: () => void }) {
                 className="rounded border border-surface-600 px-2 py-1 text-slate-300 hover:bg-surface-700 disabled:opacity-50"
                 onClick={() => void run()}
                 disabled={busy}
-                title="Read the game's LogBackups folders for blueprint awards from before recording was on"
+                title="Read the game's LogBackups folders for blueprint awards from before recording was on, and for missions from sessions recording missed"
             >
                 {busy ? "Importing…" : "Import old logs"}
             </button>
@@ -129,8 +129,7 @@ export function GameLogSection({ summary, view, onImported }: { summary: StatsSu
         g.kills.total + g.deaths.total + g.vehicles.total + g.missions.accepted + g.zones.length + g.insurance_claims + g.session_count + g.blueprints.total === 0 &&
         g.missions.ended.length === 0;
     return (
-        <Section title="Game.log">
-            <ImportLogs onDone={onImported} />
+        <Section title="Game.log" actions={<ImportLogs onDone={onImported} />}>
             {empty ? (
                 <Empty text="No Game.log events recorded in this range. They are read while the game runs and recording is on." />
             ) : (
@@ -195,7 +194,7 @@ export function GameLogSection({ summary, view, onImported }: { summary: StatsSu
                         load={(q, limit) => api.getStatsTable<StatsLogEvent>(q, { table: "game_events" }, limit)}
                         rowKey={(e, i) => `${e.at_ms}-${i}`}
                         columns={[
-                            { header: "When", cell: (e) => formatUtcDateTime(e.at_ms), className: "whitespace-nowrap" },
+                            { header: "When", cell: (e) => formatDateTime(e.at_ms), className: "whitespace-nowrap" },
                             { header: "Event", cell: (e) => describe(e).what, className: "whitespace-nowrap" },
                             { header: "Detail", cell: (e) => describe(e).detail },
                             { header: "Zone", cell: (e) => e.zone ?? "—" },
@@ -208,7 +207,7 @@ export function GameLogSection({ summary, view, onImported }: { summary: StatsSu
                             load={(q, limit) => api.getStatsTable<StatsLogSession>(q, { table: "sessions" }, limit)}
                             rowKey={(s) => String(s.at_ms)}
                             columns={[
-                                { header: "Session started", cell: (s) => formatUtcDateTime(s.at_ms), className: "whitespace-nowrap" },
+                                { header: "Session started", cell: (s) => formatDateTime(s.at_ms), className: "whitespace-nowrap" },
                                 { header: "Build", cell: (s) => s.build ?? "—" },
                                 { header: "Environment", cell: (s) => s.environment ?? "—" },
                             ]}

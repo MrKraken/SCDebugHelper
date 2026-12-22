@@ -6,34 +6,42 @@ export function Section({
     title,
     value,
     hint,
+    actions,
     className = "",
     children,
 }: {
     title: string;
     value?: string;
     hint?: string;
+    /** Controls for the card (grouping, row count), shown on the right of the header. */
+    actions?: ReactNode;
     className?: string;
     children: ReactNode;
 }) {
     return (
         <section className={`rounded-lg border border-surface-600 bg-surface-800 p-4 space-y-3 ${className}`}>
-            <div className="flex items-baseline gap-2">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">{title}</h2>
-                {value && <span className="text-xs font-semibold tracking-wider text-slate-100 tabular-nums">· {value}</span>}
-                {hint && <span className="text-[11px] text-slate-600">{hint}</span>}
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                <div className="flex items-baseline gap-2">
+                    <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">{title}</h2>
+                    {value && <span className="text-xs font-semibold tracking-wider text-slate-100 tabular-nums">· {value}</span>}
+                    {hint && <span className="text-[11px] text-slate-600">{hint}</span>}
+                </div>
+                {actions && <div className="ml-auto flex items-center gap-3">{actions}</div>}
             </div>
             {children}
         </section>
     );
 }
 
-export function Bars({ bars, empty = "Nothing recorded in this range." }: { bars: Bar[]; empty?: string }) {
+/** Time bars, largest first. With `limit`, only the first `limit` are drawn; percentages stay shares of the whole. */
+export function Bars({ bars, limit, empty = "Nothing recorded in this range." }: { bars: Bar[]; limit?: number; empty?: string }) {
     if (bars.length === 0) return <p className="text-xs text-slate-600">{empty}</p>;
     const total = bars.reduce((sum, b) => sum + b.ms, 0);
     const top = Math.max(...bars.map((b) => b.ms));
+    const shown = limit != null ? bars.slice(0, limit) : bars;
     return (
         <ul className="space-y-1.5">
-            {bars.map((b) => (
+            {shown.map((b) => (
                 <li key={b.key} className="text-xs">
                     <div className="flex justify-between gap-3">
                         <span className="text-slate-300 truncate capitalize" title={b.label}>{b.label}</span>

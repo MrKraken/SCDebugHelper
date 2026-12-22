@@ -8,7 +8,7 @@ import {
     environmentBreakdown,
     formatDuration,
     formatUtcDate,
-    formatUtcDateTime,
+    formatDateTime,
     groupLocations,
     groupRoles,
     groupVehicles,
@@ -34,7 +34,7 @@ import { MoneyBreakdownSection } from "../components/StatsMoney";
 import { WipesSection } from "../components/StatsWipes";
 import { useSettingsStore } from "../stores/settingsStore";
 import { useStatsStore } from "../stores/statsStore";
-import { PagedTable, StatsQueryContext } from "../components/StatsTable";
+import { LimitSelect, PagedTable, StatsQueryContext, useRowLimit } from "../components/StatsTable";
 import { STREAMER_BLUR, useStreamerStore } from "../stores/streamerStore";
 
 const PRESETS: { value: RangePreset; label: string }[] = [
@@ -50,6 +50,9 @@ const REFRESH_MS = 15_000;
 
 const selectClass =
     "rounded bg-surface-700 border border-surface-600 px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-gold";
+/** The smaller select used in a card's header, next to the row count. */
+const headerSelectClass =
+    "rounded bg-surface-700 border border-surface-600 px-1.5 py-0.5 text-xs text-slate-100 focus:outline-none focus:border-gold";
 
 export default function StatsView() {
     const dbPath = useSettingsStore((s) => s.settings.stats_db_path);
@@ -72,6 +75,8 @@ export default function StatsView() {
     const [loading, setLoading] = useState(false);
     const [depth, setDepth] = useState(LAST_ITEM_DEPTH);
     const [vehicleBy, setVehicleBy] = useState<"class" | "instance">("class");
+    const [locationRows, setLocationRows] = useRowLimit("locations");
+    const [vehicleRows, setVehicleRows] = useRowLimit("vehicles");
 
     const rangeError = preset === "custom" && rangeFor("custom", Date.now(), custom) === null;
 
@@ -226,39 +231,56 @@ export default function StatsView() {
                             <Section title="Shards" className={streamer ? STREAMER_BLUR : ""}><Bars bars={entryBars(summary.shards)} /></Section>
                         </div>
 
-                        <Section title="Locations" hint="Time by place">
-                            {levels > 1 && (
-                                <label className="flex items-center gap-2 text-xs text-slate-500">
-                                    Group by
-                                    <select
-                                        value={depth}
-                                        onChange={(e) => setDepth(Number(e.target.value))}
-                                        className={selectClass}
-                                    >
-                                        <option value={LAST_ITEM_DEPTH}>No breadcrumb (last item)</option>
-                                        <option value={0}>Full breadcrumb</option>
-                                        {Array.from({ length: levels - 1 }, (_, i) => i + 1).map((n) => (
-                                            <option key={n} value={n}>Level {n}</option>
-                                        ))}
-                                    </select>
-                                </label>
-                            )}
-                            <Bars bars={locationBars} />
+                        <Section
+                            title="Locations"
+                            hint={locationBars.length > locationRows ? `Time by place · top ${locationRows} of ${locationBars.length}` : "Time by place"}
+                            actions={
+                                <>
+                                    {levels > 1 && (
+                                        <label className="flex items-center gap-1.5 text-xs text-slate-500">
+                                            Group by
+                                            <select value={depth} onChange={(e) => setDepth(Number(e.target.value))} className={headerSelectClass}>
+                                                <option value={LAST_ITEM_DEPTH}>Last place only</option>
+                                                <option value={0}>Full breadcrumb</option>
+                                                {Array.from({ length: levels - 1 }, (_, i) => i + 1).map((n) => (
+                                                    <option key={n} value={n}>Level {n}</option>
+                                                ))}
+                                            </select>
+                                        </label>
+                                    )}
+                                    <LimitSelect value={locationRows} onChange={setLocationRows} />
+                                </>
+                            }
+                        >
+                            <Bars bars={locationBars} limit={locationRows} />
                         </Section>
 
-                        <Section title="Vehicles" hint={vehicleTotal > 0 ? `${formatDuration(vehicleTotal)} seated` : "Time seated"}>
-                            <label className="flex items-center gap-2 text-xs text-slate-500">
-                                Group by
-                                <select
-                                    value={vehicleBy}
-                                    onChange={(e) => setVehicleBy(e.target.value as "class" | "instance")}
-                                    className={selectClass}
-                                >
-                                    <option value="class">Vehicle type</option>
-                                    <option value="instance">Each spawned vehicle</option>
-                                </select>
-                            </label>
-                            <Bars bars={vehicleBars} />
+                        <Section
+                            title="Vehicles"
+                            hint={[
+                                vehicleTotal > 0 ? `${formatDuration(vehicleTotal)} seated` : "Time seated",
+                                vehicleBars.length > vehicleRows ? `top ${vehicleRows} of ${vehicleBars.length}` : null,
+                            ]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            actions={
+                                <>
+                                    <label className="flex items-center gap-1.5 text-xs text-slate-500">
+                                        Group by
+                                        <select
+                                            value={vehicleBy}
+                                            onChange={(e) => setVehicleBy(e.target.value as "class" | "instance")}
+                                            className={headerSelectClass}
+                                        >
+                                            <option value="class">Vehicle type</option>
+                                            <option value="instance">Each spawned vehicle</option>
+                                        </select>
+                                    </label>
+                                    <LimitSelect value={vehicleRows} onChange={setVehicleRows} />
+                                </>
+                            }
+                        >
+                            <Bars bars={vehicleBars} limit={vehicleRows} />
                             {roleBars.length > 0 && (
                                 <div>
                                     <h3 className="text-[11px] uppercase tracking-wider text-slate-600 mb-1">By crew role</h3>
@@ -279,7 +301,7 @@ export default function StatsView() {
                                     load={(q, limit) => api.getStatsTable<StatsEvent>(q, { table: "deaths" }, limit)}
                                     rowKey={(e, i) => `${e.at_ms}-${i}`}
                                     columns={[
-                                        { header: "When", cell: (e) => formatUtcDateTime(e.at_ms), className: "whitespace-nowrap" },
+                                        { header: "When", cell: (e) => formatDateTime(e.at_ms), className: "whitespace-nowrap" },
                                         { header: "Event", cell: (e) => e.kind, className: "capitalize" },
                                         { header: "Location", cell: (e) => e.location ?? "—" },
                                         { header: "Vehicle", cell: (e) => e.vehicle ?? "—" },
