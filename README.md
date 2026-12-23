@@ -1,59 +1,236 @@
 # 🥑 SC Debug Helper from MrKraken
 For years I have cobbled together hand written, poorly optimised scripts, tools and doodads that I wouldn't release publicly. This project, is not one of those!
 
-SC Debug Helper is a Windows desktop app for Star Citizen that combines the game's local telemetry with its live `Game.log`. It is intended for personal debugging, personal stats, performance analysis, and issue-council report context. Made possible by the local game telemetry service that got enabled December 2026 and AI tooling.
+SC Debug Helper is a Windows application for Star Citizen that combines the game's local telemetry with its live `Game.log`. It is intended for personal debugging, personal stats, performance analysis, and issue-council report context. Made possible by the local game telemetry service that got enabled December 2026 and AI tooling.
 
 > [!IMPORTANT]
 > **Made by the Community** - This is an unofficial Star Citizen fan project that uses the [Star Citizen SDK](https://github.com/cig-oss/starcitizen-sdk) and is not affiliated with, endorsed by, or supported by Cloud Imperium Games or Roberts Space Industries. Use at your own discretion.
 
-## Features
-- **Debug window:** live FPS, frame timing, GPU/VRAM, server FPS, ping, packet loss, shard, process information, and recording state.
-- **Micro window:** a compact, always-on-top view with the metrics you choose.
-- **Stats:** optional historical statistics stored in SQLite.
-- **Game.log follower:** live log tail with filtering, highlighting, pause, copy, and auto-scroll.
-- **Settings:** launch-at-startup, pinning, telemetry address, passphrase, micro metrics, fonts, recording, database location, and retention.
+## What can it do?
 
-## Requirements
+- **Live Debug view:** see FPS, frame and thread timings, GPU/VRAM use, server FPS, ping, packet loss, shard details, the Star Citizen process, and recording status.
+- **Micro window:** keep only the metrics you choose in a small, always-on-top window.
+- **Optional statistics:** save local play-time and game-event history, then review it in the Stats view.
+- **Game.log viewer:** follow the live `Game.log`, filter and highlight text, pause updates, copy lines, and turn on automatic scrolling.
+- **Streamer mode:** blur private-looking details such as your username, shard, file paths, and `Game.log` text.
+
+> [!TIP]
+> The app is primarily for personal diagnostics and local statistics. It does not interact with Star Citizen controls or change the game.
+
+## Getting started
+
+### Requirements
+
+
 - Windows
-- Star Citizen
-- The game telemetry service enabled
+- Star Citizen installed
+- Star Citizen's local game telemetry service enabled
 
-## Enable telemetry
+### 1. Install or run the app
+
+Download the Windows installer from the [latest GitHub release](https://github.com/MrKraken/SCDebugHelper/releases), or run an installer supplied by the maintainer or community fork you trust.
+
+Windows may show a SmartScreen warning because the installer is currently unsigned. Read the warning and only proceed if you are comfortable. This app is primarily for my own uses but made the source available with an installer for those that want to use it too without needing to build it.
+
+### 2. Enable game telemetry
+
 1. Start Star Citizen.
 2. Open **Options > Comms, FOIP, VR & Head Tracking**.
 3. Set **Game Telemetry** to **Yes**.
-4. Enable **Game Telemetry Debug Info** if performance and connection fields are needed.
-5. Copy the telemetry passphrase from **Game Telemetry Passphrase**.
+4. Enable **Game Telemetry Debug Info** for performance and connection fields.
+5. Copy the passphrase shown under **Game Telemetry Passphrase**.
 
-The app connects only to the local telemetry service at `127.0.0.1:2942` by default. Do not enable **Local Services Access: External** unless you understand and trust every device on the network path. The telemetry connection is not encrypted and an external listener could read the passphrase and telemetry data.
-
-You can instead enable the service through `user.cfg`:
+You can also enable telemetry through `user.cfg`. Add these lines:
 
 ```ini
 server.game.telemetry.enabled = 1
 server.game.telemetry.debug.displayinfo = 1
 ```
 
-Then open the app, paste the passphrase in Settings if needed, and connect. The app can also detect the passphrase saved in a supported Star Citizen player profile.
+Restart the game after changing `user.cfg`.
 
-## Recording and privacy
+### 3. Connect the app
+Open SC Debug Helper and start Star Citizen. The app normally connects automatically to the local telemetry service at `127.0.0.1:2942`.
+
+If it does not connect:
+1. Open the **Settings** tab.
+2. Check the telemetry address.
+3. Turn on **Detect the passphrase from the game profile**, or manually paste your passphrase into **Passphrase**.
+
+[Screenshot placeholder: Settings view showing Game connection options]
+
+> [!WARNING]
+> Do not enable **Local Services Access: External** unless you understand and trust every device on the network path. The telemetry connection is not encrypted, so an external listener could read the passphrase and telemetry data.
+
+## Using the app
+
+### Debug tab
+
+The Debug tab is the main live view. Use it to inspect:
+
+- **Performance:** client FPS, frame time, CPU-thread timings, GPU time, and VRAM use.
+- **Connection:** server FPS, ping, packet loss, server hitch count, and shard.
+- **History:** short graphs for FPS, frame time, ping, and packet loss.
+- **Game process:** channel, branch, P4 change, running time, and `Game.log` location.
+- **Recording:** whether statistics are active and which database is in use.
+
+You can switch the history graph between 1, 3, and 5 minutes.
+
+<img width="656" height="571" alt="image" src="https://github.com/user-attachments/assets/9cc6e999-6206-4c24-8082-d4b826c9ba7a" />
+
+
+### Micro window
+
+The Micro window is a compact view for keeping selected information on screen while playing.
+
+- Click the Micro-window icon in the header to show or hide it.
+- Choose which metrics appear under **Settings > Micro window**.
+- Use **Pin the micro window above other applications** to keep it on top.
+- Choose wide or tall layouts by resizing the window.
+
+<img width="1430" height="246" alt="2026-12-21_StarCitizen_Z5LOvoTPNI" src="https://github.com/user-attachments/assets/bd5b974b-3155-44e9-a749-5f1afe60cc2a" />
+
+
+
+### Stats tab
+
+The Stats tab shows recorded history. Before it can show anything:
+
+1. Open **Settings > Recording**.
+2. Turn on **Record statistics**.
+3. Optionally choose live telemetry, `Game.log` events, or both.
+4. Play while Star Citizen telemetry is enabled.
+
+You can filter stats by date, channel, branch, player, and wipe status. The view includes play time, locations, vehicles, events, economy, combat, travel, network data, and other game activity.
+
+**Contracts** lists every mission you accepted, read from `Game.log`, with its result. Contracts don't survive the end of a session. If you log out, change shard, or aren't back within 15 minutes of a crash or disconnect, open contracts show as **Lost**, with the reason. A contract you return to in time, and that the game brings back, stays open. Giver, objectives and tracked time are added when the telemetry tracked the contract. **Import old logs** also brings in missions from sessions that recording missed.
+
+<img width="1005" height="745" alt="image" src="https://github.com/user-attachments/assets/69dfbcf9-f029-4f36-975c-669332a8cfab" />
+<img width="1005" height="996" alt="image" src="https://github.com/user-attachments/assets/5e6ac6d3-bf9c-432f-9ec3-94c224a581ad" />
+
+
+### Game.log viewer
+
+The Debug tab can display the latest `Game.log` lines. From this area you can filter, highlight, pause, copy, and enable automatic scrolling.
+
+Game.log viewing can be turned on or off under **Settings > Console tail**. The Settings view also controls the number of visible lines and log font.
+
+<img width="652" height="238" alt="image" src="https://github.com/user-attachments/assets/98dc0ed2-887c-49e5-83fd-a17f811a44b9" />
+
+
+### Streamer mode
+
+Turn on **Streamer mode** from the header or Settings to blur potentially sensitive details in the app. It blurs information such as usernames, shard names, file paths, and `Game.log` output.
+
+Streamer mode is intended as a visible precaution; it does not remove data from the local database.
+<img width="665" height="996" alt="image" src="https://github.com/user-attachments/assets/1b925ffa-3af5-4ca8-bffd-5eccb9d4fafb" />
+
+
+### System tray
+
+Closing the main window can either hide it in the tray or quit the app, depending on **Settings > Close behaviour**.
+
+Right-click or left-click the tray icon to open the app or access tray options for the micro window, pinning, recording, startup, updates, and quitting.
+
+<img width="362" height="284" alt="image" src="https://github.com/user-attachments/assets/07688836-4790-43c5-b842-2f207c7df1b0" />
+
+
+## Settings guide
+
+All settings are available from the **Settings** tab.
+
+### Windows and startup
+
+- **Start with Windows:** launch hidden in the tray and begin listening automatically.
+- **Open this window when launched at boot:** show the main window after a startup launch.
+- **Pinning:** keep the main or micro window above other applications.
+- **Close behaviour:** minimise to the tray or quit the app when the X button is pressed.
+- **Streamer mode:** blur sensitive-looking interface data.
+
+### Text and appearance
+
+- Change the whole-interface text size using the A− / A+ controls or **Text size**.
+- Choose a system font or enter a CSS font-family list.
+- Separate font settings are available for the `Game.log` tail.
+
+### Recording and history
+
 - Recording is off by default.
-- When recording is enabled, telemetry and/or `Game.log` events may be stored locally in SQLite.
-- The default database is `%APPDATA%\StarCitizenStats\stats.db`; it can be changed in Settings.
+- The default database is `%APPDATA%\StarCitizenStats\stats.db`.
+- The database file can be changed, created, or opened from Settings.
+- History can be retained for a set number of days, or indefinitely with **0**.
+- Before an app update changes the database format, a copy of the old database is saved next to it (for example `stats.db.v8.bak`).
+- **Clear history** deletes the recorded data in the selected database after confirmation.
+- Apps that use the same database take turns recording, so one app should remain the recorder while another app runs in a passive state.
+
+<img width="649" height="350" alt="image" src="https://github.com/user-attachments/assets/3657e403-d947-4ff8-80fd-7f43b1915a82" />
+
+### Updates
+
+Update checking is off by default. If enabled, or when you press **Check now**, the app makes one HTTPS request to GitHub to compare the installed version with the latest release.
+
+The app does not download or install updates automatically. It opens the GitHub release page so you can choose what to install.
+
+## Privacy and local data
+
+- Recording is off unless you enable it.
+- Telemetry and `Game.log` events are stored locally in SQLite only when their matching recording option is enabled.
 - Settings are stored at `%APPDATA%\SCDebugHelper\settings.json`.
-- A manually entered passphrase is stored with the app settings. The passphrase is sent only to the game as the local gRPC `Authorization: Bearer <passphrase>` header and is redacted from application debug output.
-- Telemetry is not automatically pooled across players or uploaded by this app. It is single-user, local only.
-- Delete the database and settings when you want to remove locally stored data. Settings also provide database retention controls.
+- A manually entered passphrase is stored with the app settings.
+- The passphrase is sent only to the game as a local gRPC authorization header and is redacted from application debug output.
+- This app does not pool or upload telemetry for a shared service.
+- Apart from the optional update check, the app makes no internet connections.
 
-Only process the telemetry fields needed for the app feature you use. The app does not trigger Star Citizen gameplay actions, automate gameplay, change game files, or send telemetry to an external service.
+To remove locally stored data:
 
-## Installation
+1. Delete or clear the statistics database in **Settings > Recording**.
+2. Delete `%APPDATA%\SCDebugHelper\settings.json`.
+3. Remove the app through Windows Settings if you no longer want it installed.
 
-Use a release installer from the maintainer or build from source. An unofficial community build must keep its community branding and must not use CIG names or logos in the fork name, icon, store listing, or branding.
+Keep the passphrase private. Do not post it in issues, logs, screenshots, or public repositories.
 
-Official releases are built and published by GitHub Actions when a `vMAJOR.MINOR.PATCH` tag is pushed. Release notes are generated from merged pull requests. Windows installers are currently unsigned and may show a SmartScreen warning.
+## Troubleshooting
 
-## Build from source
+### The app says it is offline or waiting for the game
+
+- Confirm Star Citizen is running.
+- Confirm **Game Telemetry** is set to **Yes**.
+- Enable **Game Telemetry Debug Info** if performance fields are missing.
+- Restart Star Citizen after changing telemetry settings or `user.cfg`.
+- Check that **Telemetry address** is `127.0.0.1:2942` unless you intentionally use another local address.
+
+### The passphrase is not detected
+
+- Turn on passphrase detection in Settings.
+- Add the correct Star Citizen channel folder under **Extra game folders**.
+- Paste the passphrase manually into **Passphrase**.
+- Confirm the passphrase is entered exactly as shown by the game.
+
+### No history appears in Stats
+
+- Turn on **Record statistics** and at least one recording source.
+- Confirm the database file exists and is accessible.
+- Make sure telemetry is live while you play.
+- Select a date range that includes the play session.
+- Wait for the Stats tab to refresh or press the refresh button.
+
+### No Game.log lines appear
+
+- Confirm **Show the Game.log tail on the Debug tab** is enabled.
+- Confirm Star Citizen is running and has created or updated `Game.log`.
+- Check **Extra game folders** if the game is installed in a channel location that the app has not detected.
+
+### Windows SmartScreen warning
+
+The installers are unsigned. Only continue if you downloaded the installer from the maintainer's official release source or a trusted community fork.
+
+## For developers
+
+Official releases are built and published by GitHub Actions when a `vMAJOR.MINOR.PATCH` tag is pushed. Release notes are generated from merged pull requests.
+
+An unofficial community build must keep its community branding and must not use CIG names or logos in the fork name, icon, store listing, or branding.
+
+### Build from source
 
 ```powershell
 npm install
@@ -65,7 +242,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 
 Launch with `--background` to start hidden in the tray.
 
-## Project layout
+### Project layout
 
 - `src-tauri/` - Tauri 2 backend: telemetry gRPC client, `Game.log` and process monitoring, settings, tray, and commands.
 - `src/` - React frontend: main, micro, stats, and settings views.
@@ -74,7 +251,7 @@ Launch with `--background` to start hidden in the tray.
 - `crates/sc-passphrase/` - Windows player-profile passphrase detection.
 - `protos/` - copies of the Star Citizen telemetry Protocol Buffers schemas used by this app.
 
-## SDK licence and attribution
+## Licence and attribution
 
 The Star Citizen SDK source, documentation, and telemetry schemas are covered by the **Star Citizen Developer Terms and Licence**. See [LICENSE](LICENSE) and the original SDK [LICENSE](https://github.com/cig-oss/starcitizen-sdk/blob/main/LICENSE).
 
@@ -93,7 +270,7 @@ Star Citizen, Squadron 42, Roberts Space Industries, Cloud Imperium Games, and r
 
 ## Third-party software
 
-Third-party dependencies retain their own licences. Dependency notices and license texts must remain in source and packaged distributions as required by those licences.
+Third-party dependencies retain their own licences. Dependency notices and licence texts must remain in source and packaged distributions as required by those licences.
 
 The SDK's Telemetry Viewer notice is available in the [SDK `NOTICE`](https://github.com/cig-oss/starcitizen-sdk/blob/main/NOTICE). The app's own Rust and JavaScript dependency lists are defined in `src-tauri/Cargo.toml`, `crates/*/Cargo.toml`, and `package.json`; lockfiles record resolved dependency versions.
 
@@ -102,7 +279,7 @@ The SDK's Telemetry Viewer notice is available in the [SDK `NOTICE`](https://git
 - Keep the passphrase private and do not post it in issues, logs, screenshots, or public repositories.
 - Do not enable external local-services access on an untrusted network.
 - Use Windows account protections appropriate for the player account and locally stored database.
-- Reporting security incidents should be done privately; do not disclose an active vulnerability in a public issue.
+- Report security incidents privately; do not disclose an active vulnerability in a public issue.
 
 For SDK or game-telemetry vulnerabilities, use the contact documented by the SDK in [SECURITY.md](https://github.com/cig-oss/starcitizen-sdk/blob/main/SECURITY.md).
 

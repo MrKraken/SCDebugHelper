@@ -1,11 +1,11 @@
 //! SQLite storage: schema, the tracker sink, the single-writer lease, crash recovery and retention.
 
-use crate::tracker::{ContractRow, EventRow, IntervalRow, LogContext, MetricRow, SampleRow, Sink};
+use crate::tracker::{EventRow, IntervalRow, LogContext, MetricRow, SampleRow, Sink, TrackRow};
 use rusqlite::{Connection, OptionalExtension, params};
 use sc_gamelog::LogEvent;
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 9;
 
 /// The schema version this build writes. Databases newer than this are refused for writing (see [`open`]).
 pub const SUPPORTED_SCHEMA: i32 = SCHEMA_VERSION;
@@ -234,6 +234,91 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              CREATE INDEX IF NOT EXISTS metrics_metric_start ON metrics(metric, start_ms);",
         )?;
     }
+    if version < 8 {
+        // v8: account wipes the player records by hand. They break time-range stats per player and backend.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS wipes (
+                 id INTEGER PRIMARY KEY,
+                 player TEXT NOT NULL,
+                 backend TEXT NOT NULL,
+                 at_ms INTEGER NOT NULL,
+                 auec INTEGER NOT NULL DEFAULT 0,
+                 rep INTEGER NOT NULL DEFAULT 0,
+                 blueprints INTEGER NOT NULL DEFAULT 0,
+                 created_ms INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS wipes_player_backend_at ON wipes(player, backend, at_ms);",
+        )?;
+    }
+    if version < 9 {
+        // v9: missions from Game.log, one per mission id, and the telemetry's contract tracking as one row per stint.
+        // The game reuses telemetry contract ids, so v1-v8 merged unrelated sightings into one `contracts` row. That
+        // table is left as it was for older readers; its rows are copied into stints marked `legacy`, or `merged` when
+        // they span more than one game session.
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let step = conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS missions (
+                 mission_id TEXT PRIMARY KEY,
+                 player TEXT,
+                 channel TEXT,
+                 branch TEXT,
+                 p4_change TEXT,
+                 title TEXT NOT NULL,
+                 reputation INTEGER,
+                 blueprint INTEGER NOT NULL DEFAULT 0,
+                 accepted_ms INTEGER NOT NULL,
+                 last_announced_ms INTEGER NOT NULL,
+                 ended_ms INTEGER,
+                 outcome TEXT,
+                 cause TEXT,
+                 source TEXT,
+                 at_risk_until_ms INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS missions_accepted ON missions(accepted_ms);
+             CREATE TABLE IF NOT EXISTS contract_tracks (
+                 id INTEGER PRIMARY KEY,
+                 contract_id TEXT NOT NULL,
+                 player TEXT,
+                 channel TEXT,
+                 branch TEXT,
+                 p4_change TEXT,
+                 title TEXT NOT NULL,
+                 giver_name TEXT NOT NULL DEFAULT '',
+                 shard_id TEXT,
+                 start_ms INTEGER NOT NULL,
+                 end_ms INTEGER NOT NULL,
+                 open INTEGER NOT NULL DEFAULT 0,
+                 objectives_done INTEGER,
+                 objectives_total INTEGER,
+                 ends_at_ms INTEGER,
+                 mission_id TEXT,
+                 link TEXT,
+                 legacy TEXT
+             );
+             CREATE INDEX IF NOT EXISTS contract_tracks_start ON contract_tracks(start_ms);
+             INSERT INTO contract_tracks (contract_id, player, channel, branch, p4_change, title, giver_name, start_ms,
+                     end_ms, objectives_done, objectives_total, ends_at_ms, mission_id, link, legacy)
+                 SELECT contract_id, NULLIF(player, ''), channel, branch, p4_change, title, giver_name, first_seen_ms,
+                        last_seen_ms, objectives_done, objectives_total, ends_at_ms, mission_id,
+                        CASE WHEN mission_id IS NULL THEN 'none' ELSE 'legacy' END,
+                        CASE WHEN last_seen_ms - first_seen_ms > 43200000
+                                  OR EXISTS (SELECT 1 FROM log_events s WHERE s.kind = 'session_start'
+                                                 AND s.at_ms > c.first_seen_ms AND s.at_ms < c.last_seen_ms)
+                             THEN 'merged' ELSE 'legacy' END
+                 FROM contracts c WHERE NOT EXISTS (SELECT 1 FROM contract_tracks);
+             PRAGMA user_version = 9;",
+        );
+        match step {
+            Ok(()) => conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+        if let Err(e) = crate::missions::rebuild(conn, now_ms()) {
+            log::warn!("stats: could not build missions from Game.log: {e}");
+        }
+    }
     if version < SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -275,8 +360,31 @@ pub fn open(path: &Path) -> Result<Connection, String> {
     if version > SCHEMA_VERSION {
         return Err(newer_schema_message(path, version));
     }
-    configure(&conn).and_then(|_| migrate(&conn)).map_err(|e| format!("{}: {e}", path.display()))?;
+    configure(&conn).map_err(|e| format!("{}: {e}", path.display()))?;
+    if (1..SCHEMA_VERSION).contains(&version) {
+        backup_before_upgrade(&conn, path, version)?;
+    }
+    migrate(&conn).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(conn)
+}
+
+/// Copies the database aside (`stats.db.v8.bak` next to it) before an upgrade changes it. A copy already made for
+/// the same version is kept: it is the older one.
+fn backup_before_upgrade(conn: &Connection, path: &Path, version: i32) -> Result<(), String> {
+    let name = path.file_name().map_or_else(|| "stats.db".into(), |n| n.to_string_lossy().into_owned());
+    let target = path.with_file_name(format!("{name}.v{version}.bak"));
+    if target.exists() {
+        return Ok(());
+    }
+    match conn.execute("VACUUM INTO ?1", params![target.to_string_lossy()]) {
+        Ok(_) => {
+            log::info!("stats: backed up {} to {} before upgrading it", path.display(), target.display());
+            Ok(())
+        }
+        // Another app opening the same database made the copy first.
+        Err(_) if target.exists() => Ok(()),
+        Err(e) => Err(format!("could not back up {} before upgrading it: {e}", path.display())),
+    }
 }
 
 fn newer_schema_message(path: &Path, version: i32) -> String {
@@ -456,25 +564,41 @@ impl Sink for SqliteSink {
         }
     }
 
-    fn touch_contract(&mut self, c: &ContractRow, seen_ms: i64) {
-        if let Err(e) = self.conn.execute(
-            "INSERT INTO contracts (contract_id, player, channel, branch, p4_change, title, giver_name, first_seen_ms,
-                 last_seen_ms, objectives_done, objectives_total, ends_at_ms, outcome)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11, ?12)
-             ON CONFLICT (contract_id, player) DO UPDATE SET
-                 title = excluded.title,
-                 giver_name = excluded.giver_name,
-                 last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms),
-                 objectives_done = excluded.objectives_done,
-                 objectives_total = excluded.objectives_total,
-                 ends_at_ms = excluded.ends_at_ms,
-                 outcome = excluded.outcome",
-            params![
-                c.id, c.player.clone().unwrap_or_default(), c.channel, c.branch, c.p4_change, c.title, c.giver_name,
-                seen_ms, c.objectives_completed, c.objectives_total, c.ends_at_ms, c.outcome
-            ],
-        ) {
-            log::warn!("stats: could not record contract {}: {e}", c.id);
+    fn write_track(&mut self, id: Option<i64>, t: &TrackRow, open: bool) -> Option<i64> {
+        let result = match id {
+            None => self
+                .conn
+                .execute(
+                    "INSERT INTO contract_tracks (contract_id, player, channel, branch, p4_change, title, giver_name,
+                         shard_id, start_ms, end_ms, open, objectives_done, objectives_total, ends_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    params![
+                        t.contract_id, t.player, t.channel, t.branch, t.p4_change, t.title, t.giver_name, t.shard_id,
+                        t.start_ms, t.end_ms, open as i32, t.objectives_completed, t.objectives_total, t.ends_at_ms
+                    ],
+                )
+                .map(|_| self.conn.last_insert_rowid()),
+            // The player and shard may only become known after the stint started.
+            Some(id) => self
+                .conn
+                .execute(
+                    "UPDATE contract_tracks SET player = COALESCE(player, ?2), title = ?3, giver_name = ?4,
+                         end_ms = MAX(end_ms, ?5), open = ?6, objectives_done = ?7, objectives_total = ?8, ends_at_ms = ?9,
+                         shard_id = COALESCE(shard_id, ?10)
+                     WHERE id = ?1",
+                    params![
+                        id, t.player, t.title, t.giver_name, t.end_ms, open as i32, t.objectives_completed,
+                        t.objectives_total, t.ends_at_ms, t.shard_id
+                    ],
+                )
+                .map(|_| id),
+        };
+        match result {
+            Ok(id) => Some(id),
+            Err(e) => {
+                log::warn!("stats: could not record contract {}: {e}", t.contract_id);
+                id
+            }
         }
     }
 }
@@ -514,7 +638,8 @@ pub fn release_lease(conn: &Connection, owner: &str) {
 pub fn recover_open(conn: &Connection) -> rusqlite::Result<usize> {
     Ok(conn.execute("UPDATE intervals SET open = 0 WHERE open = 1", [])?
         + conn.execute("UPDATE samples SET open = 0 WHERE open = 1", [])?
-        + conn.execute("UPDATE metrics SET open = 0 WHERE open = 1", [])?)
+        + conn.execute("UPDATE metrics SET open = 0 WHERE open = 1", [])?
+        + conn.execute("UPDATE contract_tracks SET open = 0 WHERE open = 1", [])?)
 }
 
 /// Deletes everything older than `days`. Returns the number of rows removed.
@@ -528,6 +653,8 @@ pub fn purge_older_than(conn: &Connection, days: u32, now: i64) -> rusqlite::Res
     removed += conn.execute("DELETE FROM metrics WHERE end_ms < ?1 AND open = 0", params![cutoff])?;
     removed += conn.execute("DELETE FROM events WHERE at_ms < ?1", params![cutoff])?;
     removed += conn.execute("DELETE FROM contracts WHERE last_seen_ms < ?1", params![cutoff])?;
+    removed += conn.execute("DELETE FROM contract_tracks WHERE end_ms < ?1 AND open = 0", params![cutoff])?;
+    removed += conn.execute("DELETE FROM missions WHERE COALESCE(ended_ms, last_announced_ms) < ?1", params![cutoff])?;
     removed += conn.execute("DELETE FROM log_events WHERE at_ms < ?1", params![cutoff])?;
     Ok(removed)
 }
@@ -547,160 +674,12 @@ pub fn record_log_event(conn: &Connection, e: &LogEvent, context: &LogContext) -
     Ok(added > 0)
 }
 
-/// How a mission ended according to the log, or `None` when the log doesn't say clearly (`ENDED`, `Deactivate`).
-/// The server's `MissionEnded` state wins over the client's `EndMission` completion type.
-fn log_outcome(mission_end: Option<&str>, mission_result: Option<&str>) -> Option<&'static str> {
-    let from_end = mission_end.and_then(|s| match s {
-        "completed" => Some("completed"),
-        "failed" => Some("failed"),
-        "expired" => Some("expired"),
-        "abandoned" | "withdrawn" => Some("abandoned"),
-        _ => None,
-    });
-    from_end.or_else(|| {
-        mission_result.and_then(|s| match s {
-            "complete" => Some("completed"),
-            "abandon" => Some("abandoned"),
-            "fail" => Some("failed"),
-            _ => None,
-        })
-    })
-}
-
-/// The title without its trailing `[175 Rep]`, `[BP]` and `*` markers, so the telemetry's contract title and the
-/// log's notification title compare equal.
-fn plain_title(title: &str) -> String {
-    let mut t = title.trim().trim_end_matches('*').trim_end();
-    while t.ends_with(']') {
-        match t.rfind('[') {
-            Some(at) => t = t[..at].trim_end(),
-            None => break,
-        }
-    }
-    t.to_string()
-}
-
-/// A contract's end in the log is logged within this long after the telemetry stopped tracking it.
-const LOG_END_AFTER_MS: i64 = 120_000;
-/// ... and at most this long before the telemetry first saw it tracked.
-const LOG_END_BEFORE_MS: i64 = 5_000;
-
-/// Settles contracts the telemetry left without a reliable outcome (`dropped`, or still open) using the log's mission
-/// results. The telemetry's contract id is not the log's mission id, so a contract is matched by title and time: the
-/// mission was accepted under that title no later than the contract was last seen, and ended within a short window
-/// of when tracking stopped. A completed contract has all its objectives counted done. Returns the rows changed.
-pub fn reconcile_contract_outcomes(conn: &Connection) -> rusqlite::Result<usize> {
-    struct Mission {
-        id: String,
-        title: String,
-        player: Option<String>,
-        accepted_ms: i64,
-        ended_ms: i64,
-        outcome: &'static str,
-    }
-    let mut missions: Vec<Mission> = Vec::new();
-    {
-        let mut ends = conn.prepare(
-            "SELECT ref_id, kind, state, at_ms FROM log_events
-             WHERE kind IN ('mission_end', 'mission_result') AND ref_id IS NOT NULL ORDER BY at_ms",
-        )?;
-        let mut by_id: std::collections::HashMap<String, (Option<String>, Option<String>, i64)> = Default::default();
-        for row in ends.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?))
-        })? {
-            let (id, kind, state, at) = row?;
-            let entry = by_id.entry(id).or_insert((None, None, at));
-            if kind == "mission_end" { entry.0 = state } else { entry.1 = state }
-            entry.2 = entry.2.min(at);
-        }
-        let mut accepted = conn.prepare(
-            "SELECT ref_id, subject, player, MIN(at_ms) FROM log_events
-             WHERE kind = 'contract_accepted' AND ref_id IS NOT NULL AND subject IS NOT NULL GROUP BY ref_id",
-        )?;
-        for row in accepted.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?))
-        })? {
-            let (id, title, player, at) = row?;
-            let Some((end, result, ended_ms)) = by_id.get(&id) else { continue };
-            if let Some(outcome) = log_outcome(end.as_deref(), result.as_deref()) {
-                missions.push(Mission {
-                    id,
-                    title: plain_title(&title),
-                    player,
-                    accepted_ms: at,
-                    ended_ms: *ended_ms,
-                    outcome,
-                });
-            }
-        }
-    }
-    if missions.is_empty() {
-        return Ok(0);
-    }
-
-    let mut contracts = conn.prepare(
-        "SELECT id, title, player, first_seen_ms, last_seen_ms, outcome, objectives_total, objectives_done, mission_id
-         FROM contracts ORDER BY first_seen_ms",
-    )?;
-    let rows = contracts
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<i64>>(6)?,
-                r.get::<_, Option<i64>>(7)?,
-                r.get::<_, Option<String>>(8)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut claimed = vec![false; missions.len()];
-    let mut changed = 0;
-    for (id, title, player, first, last, outcome, total, done, mission_id) in rows {
-        let title = plain_title(&title);
-        let best = missions
-            .iter()
-            .enumerate()
-            .filter(|(i, m)| {
-                !claimed[*i]
-                    && m.title == title
-                    && m.accepted_ms <= last
-                    && m.ended_ms >= first - LOG_END_BEFORE_MS
-                    && m.ended_ms <= last + LOG_END_AFTER_MS
-                    && m.player.as_deref().is_none_or(|p| player.is_empty() || p == player)
-            })
-            .min_by_key(|(_, m)| (m.ended_ms - last).abs());
-        let Some((i, m)) = best else { continue };
-        // Contracts already settled still own their mission, so a later contract with the same title can't take it.
-        claimed[i] = true;
-        if !matches!(outcome.as_deref(), None | Some("dropped")) {
-            // Already settled (by the telemetry); only remember which mission it was.
-            if mission_id.as_deref() != Some(m.id.as_str()) {
-                conn.execute("UPDATE contracts SET mission_id = ?2 WHERE id = ?1", params![id, m.id])?;
-            }
-            continue;
-        }
-        let done_now = if m.outcome == "completed" { total.or(done) } else { done };
-        if outcome.as_deref() != Some(m.outcome) || done_now != done || mission_id.as_deref() != Some(m.id.as_str()) {
-            conn.execute(
-                "UPDATE contracts SET outcome = ?2, objectives_done = ?3, mission_id = ?4 WHERE id = ?1",
-                params![id, m.outcome, done_now, m.id],
-            )?;
-            changed += 1;
-        }
-    }
-    Ok(changed)
-}
-
 /// Deletes recorded history. Intervals and samples still open (being recorded right now) are kept.
 pub fn clear_history(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "DELETE FROM intervals WHERE open = 0; DELETE FROM samples WHERE open = 0; DELETE FROM metrics WHERE open = 0;
-         DELETE FROM events; DELETE FROM contracts; DELETE FROM log_events;",
+         DELETE FROM events; DELETE FROM contracts; DELETE FROM log_events; DELETE FROM missions;
+         DELETE FROM contract_tracks WHERE open = 0;",
     )
 }
 
@@ -847,82 +826,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn log_results_settle_dropped_contracts_by_title_and_time() {
-        let path = temp_db("settle");
-        let conn = open(&path).unwrap();
-        // Telemetry contract ids differ from the log's mission ids; these mirror a real session.
-        for (id, title, first, last, outcome, done, total) in [
-            ("c8ef16de", "Missing: Qadir Brandis [50 Rep]", 1_797_671_848_069_i64, 1_797_671_990_136_i64, Some("dropped"), 1, 2),
-            ("48c283cc", "Ship In Distress [300 Rep] [BP]", 1_797_668_601_578, 1_797_670_503_014, Some("dropped"), 0, 1),
-            ("old", "Blackbox Recovery Request [200 Rep]", 1_797_647_697_330, 1_797_648_501_103, Some("dropped"), 1, 3),
-            ("open", "Split-Location Recovery [100 Rep]", 1_797_681_498_410, 1_797_683_101_265, None, 0, 4),
-        ] {
-            conn.execute(
-                "INSERT INTO contracts (contract_id, player, title, giver_name, first_seen_ms, last_seen_ms, outcome,
-                     objectives_done, objectives_total) VALUES (?1, 'K', ?2, '', ?3, ?4, ?5, ?6, ?7)",
-                params![id, title, first, last, outcome, done, total],
-            )
-            .unwrap();
-        }
-        let log = |kind: &str, at: i64, ref_id: &str, subject: Option<&str>, state: Option<&str>, hash: i64| {
-            let e = LogEvent {
-                at_ms: at,
-                kind: match kind {
-                    "contract_accepted" => "contract_accepted",
-                    "mission_end" => "mission_end",
-                    _ => "mission_result",
-                },
-                subject: subject.map(str::to_string),
-                state: state.map(str::to_string),
-                ref_id: Some(ref_id.to_string()),
-                line_hash: hash,
-                ..Default::default()
-            };
-            record_log_event(&conn, &e, &LogContext { player: Some("K".into()), ..Default::default() }).unwrap();
-        };
-        log("contract_accepted", 1_797_671_276_307, "3dd0f552", Some("Missing: Qadir Brandis"), None, 1);
-        log("mission_end", 1_797_671_990_030, "3dd0f552", None, Some("completed"), 2);
-        log("contract_accepted", 1_797_668_601_389, "58d64f75", Some("Ship In Distress"), None, 3);
-        log("mission_result", 1_797_670_502_860, "58d64f75", None, Some("abandon"), 4);
-        log("contract_accepted", 1_797_681_498_000, "9dace0b2", Some("Split-Location Recovery"), None, 5);
-
-        assert_eq!(reconcile_contract_outcomes(&conn).unwrap(), 2);
-        let row = |id: &str| -> (Option<String>, i64) {
-            conn.query_row("SELECT outcome, objectives_done FROM contracts WHERE contract_id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap()
-        };
-        assert_eq!(row("c8ef16de"), (Some("completed".into()), 2), "completed counts every objective done");
-        let mission: Option<String> =
-            conn.query_row("SELECT mission_id FROM contracts WHERE contract_id = 'c8ef16de'", [], |r| r.get(0)).unwrap();
-        assert_eq!(mission.as_deref(), Some("3dd0f552"), "the matched mission is remembered, for payouts");
-        assert_eq!(row("48c283cc"), (Some("abandoned".into()), 0), "abandoned is stated, objectives untouched");
-        assert_eq!(row("old").0.as_deref(), Some("dropped"), "no log result, so it stays dropped");
-        assert_eq!(row("open").0, None, "a mission still running stays open");
-        assert_eq!(reconcile_contract_outcomes(&conn).unwrap(), 0, "idempotent");
-
-        // The same title accepted twice must not give one mission to two contracts.
-        conn.execute(
-            "INSERT INTO contracts (contract_id, player, title, giver_name, first_seen_ms, last_seen_ms, outcome,
-                 objectives_done, objectives_total) VALUES ('dup', 'K', 'Missing: Qadir Brandis [50 Rep]', '', ?1, ?2, 'dropped', 0, 2)",
-            params![1_797_671_850_000_i64, 1_797_671_990_200_i64],
-        )
-        .unwrap();
-        assert_eq!(reconcile_contract_outcomes(&conn).unwrap(), 0);
-        assert_eq!(row("dup").0.as_deref(), Some("dropped"));
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn plain_titles_drop_markers() {
-        assert_eq!(plain_title("Ship In Distress [300 Rep] [BP]"), "Ship In Distress");
-        assert_eq!(plain_title("Verified Bounty: X | VLRT (Solo)\u{a0} [50/100 Rep] [BP]*"), "Verified Bounty: X | VLRT (Solo)");
-        assert_eq!(plain_title("Missing: Qadir Brandis"), "Missing: Qadir Brandis");
-        assert_eq!(log_outcome(Some("ended"), Some("complete")), Some("completed"));
-        assert_eq!(log_outcome(Some("ended"), Some("deactivate")), None);
-        assert_eq!(log_outcome(Some("withdrawn"), Some("abandon")), Some("abandoned"));
-    }
-
-    #[test]
     fn upgrades_a_v5_database_with_money_columns() {
         let path = temp_db("v5_upgrade");
         drop(open(&path).unwrap());
@@ -986,11 +889,11 @@ pub(crate) mod tests {
         let a = open(&path).unwrap();
         let b = open(&path).unwrap();
         assert!(claim_lease(&a, "a", "app", 1_000).unwrap());
-        assert!(!claim_lease(&b, "b", "starsocket", 2_000).unwrap(), "fresh lease blocks the other writer");
+        assert!(!claim_lease(&b, "b", "other-instance", 2_000).unwrap(), "fresh lease blocks the other writer");
         assert!(claim_lease(&a, "a", "app", 10_000).unwrap(), "holder refreshes");
-        assert!(!claim_lease(&b, "b", "starsocket", 10_000 + LEASE_STALE_MS).unwrap());
-        assert!(claim_lease(&b, "b", "starsocket", 10_001 + LEASE_STALE_MS).unwrap(), "stale lease is taken over");
-        assert_eq!(lease_holder(&a).unwrap().unwrap().1, "starsocket");
+        assert!(!claim_lease(&b, "b", "other-instance", 10_000 + LEASE_STALE_MS).unwrap());
+        assert!(claim_lease(&b, "b", "other-instance", 10_001 + LEASE_STALE_MS).unwrap(), "stale lease is taken over");
+        assert_eq!(lease_holder(&a).unwrap().unwrap().1, "other-instance");
         release_lease(&b, "b");
         assert!(claim_lease(&a, "a", "app", 11_000 + LEASE_STALE_MS).unwrap(), "released lease is free at once");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -1038,30 +941,86 @@ pub(crate) mod tests {
             value: None,
             detail: None,
         });
-        let contract = ContractRow {
-            id: "c".into(),
+        let mut track = TrackRow {
+            contract_id: "c".into(),
             title: "T".into(),
             giver_name: "G".into(),
             objectives_completed: 1,
             objectives_total: 3,
-            ends_at_ms: 0,
-            outcome: None,
-            player: Some("K".into()),
-            channel: None,
-            branch: None,
-            p4_change: None,
+            player: None,
+            start_ms: 3_000,
+            end_ms: 3_000,
+            ..Default::default()
         };
-        sink.touch_contract(&contract, 3_000);
-        sink.touch_contract(&contract, 9_000);
-        sink.touch_contract(&contract, 4_000);
-        let (first, last): (i64, i64) = sink
+        let stint = sink.write_track(None, &track, true);
+        track.player = Some("K".into());
+        track.end_ms = 9_000;
+        assert_eq!(sink.write_track(stint, &track, true), stint, "updates keep the row id");
+        track.end_ms = 4_000;
+        sink.write_track(stint, &track, true);
+        let (start, end, player): (i64, i64, Option<String>) = sink
             .conn
-            .query_row("SELECT first_seen_ms, last_seen_ms FROM contracts", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row("SELECT start_ms, end_ms, player FROM contract_tracks", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap();
-        assert_eq!((first, last), (3_000, 9_000), "last seen never moves backwards");
+        assert_eq!((start, end), (3_000, 9_000), "the end never moves backwards");
+        assert_eq!(player.as_deref(), Some("K"), "a player learned later fills the stint in");
+        assert_eq!(recover_open(&sink.conn).unwrap(), 1, "a crashed writer's open stint is closed");
 
         assert_eq!(purge_older_than(&sink.conn, 0, 10 * DAY_MS).unwrap(), 0, "0 days keeps everything");
         assert_eq!(purge_older_than(&sink.conn, 1, 10 * DAY_MS).unwrap(), 3);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn upgrading_to_v9_backs_up_and_splits_merged_contracts() {
+        let path = temp_db("v9_upgrade");
+        drop(open(&path).unwrap());
+        {
+            // A v8 database: one contract row merged across two game sessions, one within a session.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP TABLE missions; DROP TABLE contract_tracks;
+                 INSERT INTO contracts (contract_id, player, title, giver_name, first_seen_ms, last_seen_ms, outcome, mission_id)
+                     VALUES ('769e6790', 'K', 'Return Missing Box [100/175 Rep]', 'G', 1000, 90000000, 'completed', 'm2'),
+                            ('aa', '', 'Courier', 'G', 5000, 6000, 'dropped', NULL);
+                 INSERT INTO log_events (kind, at_ms, line_hash) VALUES ('session_start', 50000, 1);
+                 INSERT INTO log_events (kind, at_ms, subject, ref_id, player, line_hash)
+                     VALUES ('contract_accepted', 89000000, 'Return Missing Box', 'm2', 'K', 2);
+                 PRAGMA user_version = 8;",
+            )
+            .unwrap();
+        }
+        let conn = open(&path).unwrap();
+        let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(version, 9);
+        assert!(path.with_file_name("stats.db.v8.bak").exists(), "a copy is kept before the upgrade");
+        let backup = Connection::open(path.with_file_name("stats.db.v8.bak")).unwrap();
+        let old: i32 = backup.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(old, 8);
+
+        type Stint = (String, Option<String>, Option<String>, Option<String>, Option<String>);
+        let rows: Vec<Stint> = conn
+            .prepare("SELECT contract_id, player, mission_id, link, legacy FROM contract_tracks ORDER BY contract_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("769e6790".into(), Some("K".into()), Some("m2".into()), Some("legacy".into()), Some("merged".into())),
+                ("aa".into(), None, None, Some("none".into()), Some("legacy".into())),
+            ]
+        );
+        let missions: i64 = conn.query_row("SELECT COUNT(*) FROM missions", [], |r| r.get(0)).unwrap();
+        assert_eq!(missions, 1, "missions are built from the log during the upgrade");
+        let left: i64 = conn.query_row("SELECT COUNT(*) FROM contracts", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 2, "the old table is left for older readers");
+        drop(conn);
+        drop(open(&path).unwrap());
+        let copies: i64 = open(&path).unwrap().query_row("SELECT COUNT(*) FROM contract_tracks", [], |r| r.get(0)).unwrap();
+        assert_eq!(copies, 2, "reopening copies nothing twice");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

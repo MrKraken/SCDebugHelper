@@ -8,6 +8,17 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_ADDRESS: &str = "127.0.0.1:2942";
 
+/// What the main window's X button does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CloseBehaviour {
+    /// Hide the window; the tray runner keeps going (and recording, if enabled).
+    #[default]
+    Tray,
+    /// Exit the whole app, including the tray runner and any recording.
+    Quit,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -38,6 +49,11 @@ pub struct Settings {
     pub micro_open: bool,
     /// Show the main window on a `--background` launch too.
     pub open_main_on_launch: bool,
+    /// What the main window's X does: minimise to the tray, or close the app.
+    pub close_behaviour: CloseBehaviour,
+
+    /// Opt-in: ask GitHub for the latest release at launch. Off by default; no other network traffic.
+    pub check_updates: bool,
 
     // Main window text
     /// Whole-interface zoom for the main window, in percent.
@@ -72,6 +88,8 @@ impl Default for Settings {
             micro_pinned: true,
             micro_open: false,
             open_main_on_launch: false,
+            close_behaviour: CloseBehaviour::Tray,
+            check_updates: false,
             ui_scale: 100,
             ui_font_family: "'Segoe UI', system-ui, sans-serif".into(),
             tail_visible: true,
@@ -152,6 +170,13 @@ mod tests {
         assert!(s.pinned);
         assert_eq!(s.telemetry_address, DEFAULT_ADDRESS);
         assert_eq!(s.tail_lines, 10);
+    }
+
+    #[test]
+    fn close_behaviour_defaults_to_tray_and_parses() {
+        assert_eq!(Settings::default().close_behaviour, CloseBehaviour::Tray);
+        let s: Settings = serde_json::from_str(r#"{"close_behaviour": "quit"}"#).unwrap();
+        assert_eq!(s.close_behaviour, CloseBehaviour::Quit);
     }
 
     #[test]

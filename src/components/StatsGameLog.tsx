@@ -1,7 +1,12 @@
-import type { StatsCount, StatsLogEvent, StatsSummary } from "../lib/tauri";
-import { formatUtcDateTime } from "../lib/statsRange";
-import { Empty, KV, th } from "./StatsExtras";
+import { useState } from "react";
+import { api } from "../lib/tauri";
+import { channelLabel } from "../lib/environment";
+import type { StatsAcceptedContract, StatsBlueprint, StatsCount, StatsLogEvent, StatsLogSession, StatsSummary } from "../lib/tauri";
+import { formatDateTime } from "../lib/statsRange";
+import { Empty, KV, WipeNote } from "./StatsExtras";
+import type { WipeView } from "../lib/wipes";
 import { Section, Stat } from "./StatsParts";
+import { PagedTable } from "./StatsTable";
 
 /** NPC archetypes read `PU_Human_Enemy_GroundCombat_NPC_ASD_grunt`; show the part that tells them apart. */
 const tidy = (name: string) =>
@@ -41,6 +46,8 @@ function describe(e: StatsLogEvent): { what: string; detail: string } {
             return { what: "Vehicle lost", detail: `${tidy(e.subject ?? "?")}${e.state ? ` · ${e.state}` : ""}` };
         case "mission_end":
             return { what: "Mission", detail: e.state ?? "ended" };
+        case "blueprint_received":
+            return { what: "Blueprint", detail: `${e.subject ?? "—"}${e.channel ? ` · ${channelLabel(e.channel)}` : ""}` };
         case "contract_accepted":
             return { what: "Contract accepted", detail: e.subject ?? "—" };
         default:
@@ -48,13 +55,81 @@ function describe(e: StatsLogEvent): { what: string; detail: string } {
     }
 }
 
-export function GameLogSection({ summary }: { summary: StatsSummary }) {
+/** Each award with when and on which environment. Rows from before a wipe (shown only on request) are dimmed. */
+function BlueprintList({ summary, view }: { summary: StatsSummary; view: WipeView }) {
+    return (
+        <div className="space-y-2">
+            <div className="flex flex-wrap items-baseline gap-x-3">
+                <h3 className="text-[11px] uppercase tracking-wider text-slate-600">Blueprints received</h3>
+                {["LIVE", "PTU"].map((b) => (
+                    <WipeNote key={b} summary={summary} backend={b} flag="blueprints" view={view} showBackend />
+                ))}
+            </div>
+            <PagedTable<StatsBlueprint>
+                id="blueprints"
+                load={(q, limit) => api.getStatsTable<StatsBlueprint>(q, { table: "blueprints" }, limit)}
+                rowKey={(b, i) => `${b.at_ms}-${i}`}
+                rowClass={(b) => (b.pre_wipe ? "opacity-50" : "")}
+                columns={[
+                    {
+                        header: "Blueprint",
+                        cell: (b) => (
+                            <>
+                                {b.name}
+                                {b.pre_wipe && (
+                                    <span className="ml-2 rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] uppercase tracking-wider text-amber-400" title="Received before a recorded wipe">
+                                        pre-wipe
+                                    </span>
+                                )}
+                            </>
+                        ),
+                    },
+                    { header: "Received", cell: (b) => formatDateTime(b.at_ms), className: "whitespace-nowrap" },
+                    { header: "Environment", cell: (b) => channelLabel(b.channel) },
+                ]}
+            />
+        </div>
+    );
+}
+
+function ImportLogs({ onDone }: { onDone: () => void }) {
+    const [busy, setBusy] = useState(false);
+    const [message, setMessage] = useState<string | null>(null);
+    const run = async () => {
+        setBusy(true);
+        setMessage(null);
+        try {
+            const r = await api.importLogBackups();
+            setMessage(`${r.events} blueprint awards and ${r.missions} missions found in ${r.files} logs${r.skipped > 0 ? ` (${r.skipped} unreadable)` : ""}`);
+            onDone();
+        } catch (e) {
+            setMessage(`Import failed: ${e}`);
+        } finally {
+            setBusy(false);
+        }
+    };
+    return (
+        <div className="flex items-center gap-3 text-xs text-slate-500">
+            <button
+                className="rounded border border-surface-600 px-2 py-1 text-slate-300 hover:bg-surface-700 disabled:opacity-50"
+                onClick={() => void run()}
+                disabled={busy}
+                title="Read the game's LogBackups folders for blueprint awards from before recording was on, and for missions from sessions recording missed"
+            >
+                {busy ? "Importing…" : "Import old logs"}
+            </button>
+            {message && <span>{message}</span>}
+        </div>
+    );
+}
+
+export function GameLogSection({ summary, view, onImported }: { summary: StatsSummary; view: WipeView; onImported: () => void }) {
     const g = summary.game_log;
     const empty =
-        g.kills.total + g.deaths.total + g.vehicles.total + g.missions.accepted + g.zones.length + g.insurance_claims + g.sessions.length === 0 &&
+        g.kills.total + g.deaths.total + g.vehicles.total + g.missions.accepted + g.zones.length + g.insurance_claims + g.session_count + g.blueprints.total === 0 &&
         g.missions.ended.length === 0;
     return (
-        <Section title="Game.log">
+        <Section title="Game.log" actions={<ImportLogs onDone={onImported} />}>
             {empty ? (
                 <Empty text="No Game.log events recorded in this range. They are read while the game runs and recording is on." />
             ) : (
@@ -96,75 +171,47 @@ export function GameLogSection({ summary }: { summary: StatsSummary }) {
                     <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
                         <KV label="Insurance claims" value={String(g.insurance_claims)} />
                         <KV label="Server disconnects" value={String(g.disconnects)} />
-                        <KV label="Game sessions" value={String(g.sessions.length)} hint="Most recent ten are listed below" />
+                        <KV label="Game sessions" value={String(g.session_count)} />
                     </div>
 
-                    {g.missions.contracts.length > 0 && (
-                        <table className="w-full text-xs">
-                            <thead className="text-left text-slate-600">
-                                <tr>
-                                    <th className={th}>Contract</th>
-                                    <th className={th}>Accepted</th>
-                                    <th className="py-1 font-normal">Rep offered</th>
-                                </tr>
-                            </thead>
-                            <tbody className="text-slate-300">
-                                {g.missions.contracts.map((c) => (
-                                    <tr key={c.title} className="border-t border-surface-700">
-                                        <td className="py-1 pr-2">{c.title}</td>
-                                        <td className="py-1 pr-2 tabular-nums">{c.accepted}</td>
-                                        <td className="py-1 tabular-nums">{c.reputation > 0 ? c.reputation.toLocaleString("en-US") : "—"}</td>
-                                    </tr>
-                                ))}
-                            </tbody>
-                        </table>
+                    {g.blueprints.total > 0 && <BlueprintList summary={summary} view={view} />}
+
+                    {g.missions.accepted > 0 && (
+                        <PagedTable<StatsAcceptedContract>
+                            id="accepted-contracts"
+                            load={(q, limit) => api.getStatsTable<StatsAcceptedContract>(q, { table: "accepted_contracts" }, limit)}
+                            rowKey={(c) => c.title}
+                            columns={[
+                                { header: "Contract", cell: (c) => c.title },
+                                { header: "Accepted", cell: (c) => c.accepted, className: "tabular-nums" },
+                                { header: "Rep offered", cell: (c) => (c.reputation > 0 ? c.reputation.toLocaleString("en-US") : "—"), className: "tabular-nums" },
+                            ]}
+                        />
                     )}
 
-                    {g.recent.length > 0 && (
-                        <table className="w-full text-xs">
-                            <thead className="text-left text-slate-600">
-                                <tr>
-                                    <th className={th}>When</th>
-                                    <th className={th}>Event</th>
-                                    <th className={th}>Detail</th>
-                                    <th className="py-1 font-normal">Zone</th>
-                                </tr>
-                            </thead>
-                            <tbody className="text-slate-300">
-                                {g.recent.map((e, i) => {
-                                    const d = describe(e);
-                                    return (
-                                        <tr key={`${e.at_ms}-${i}`} className="border-t border-surface-700">
-                                            <td className="py-1 pr-2 whitespace-nowrap">{formatUtcDateTime(e.at_ms)}</td>
-                                            <td className="py-1 pr-2 whitespace-nowrap">{d.what}</td>
-                                            <td className="py-1 pr-2">{d.detail}</td>
-                                            <td className="py-1">{e.zone ?? "—"}</td>
-                                        </tr>
-                                    );
-                                })}
-                            </tbody>
-                        </table>
-                    )}
+                    <PagedTable<StatsLogEvent>
+                        id="game-events"
+                        load={(q, limit) => api.getStatsTable<StatsLogEvent>(q, { table: "game_events" }, limit)}
+                        rowKey={(e, i) => `${e.at_ms}-${i}`}
+                        columns={[
+                            { header: "When", cell: (e) => formatDateTime(e.at_ms), className: "whitespace-nowrap" },
+                            { header: "Event", cell: (e) => describe(e).what, className: "whitespace-nowrap" },
+                            { header: "Detail", cell: (e) => describe(e).detail },
+                            { header: "Zone", cell: (e) => e.zone ?? "—" },
+                        ]}
+                    />
 
-                    {g.sessions.length > 0 && (
-                        <table className="w-full text-xs">
-                            <thead className="text-left text-slate-600">
-                                <tr>
-                                    <th className={th}>Session started</th>
-                                    <th className={th}>Build</th>
-                                    <th className="py-1 font-normal">Environment</th>
-                                </tr>
-                            </thead>
-                            <tbody className="text-slate-300">
-                                {g.sessions.map((s) => (
-                                    <tr key={s.at_ms} className="border-t border-surface-700">
-                                        <td className="py-1 pr-2 whitespace-nowrap">{formatUtcDateTime(s.at_ms)}</td>
-                                        <td className="py-1 pr-2">{s.build ?? "—"}</td>
-                                        <td className="py-1">{s.environment ?? "—"}</td>
-                                    </tr>
-                                ))}
-                            </tbody>
-                        </table>
+                    {g.session_count > 0 && (
+                        <PagedTable<StatsLogSession>
+                            id="game-sessions"
+                            load={(q, limit) => api.getStatsTable<StatsLogSession>(q, { table: "sessions" }, limit)}
+                            rowKey={(s) => String(s.at_ms)}
+                            columns={[
+                                { header: "Session started", cell: (s) => formatDateTime(s.at_ms), className: "whitespace-nowrap" },
+                                { header: "Build", cell: (s) => s.build ?? "—" },
+                                { header: "Environment", cell: (s) => s.environment ?? "—" },
+                            ]}
+                        />
                     )}
                 </>
             )}

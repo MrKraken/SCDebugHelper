@@ -15,6 +15,9 @@ pub mod kind {
     pub const MISSION_END: &str = "mission_end";
     /// How the mission ended for the player: `state` completion type, `item` reason, `target` player.
     pub const MISSION_RESULT: &str = "mission_result";
+    /// A player left a mission: `ref_id` mission, `target` the player's id. Logged when abandoning, when kicked, and
+    /// (with no result line) when logging out drops the mission.
+    pub const MISSION_LEFT: &str = "mission_left";
     /// A contract was accepted: `subject` title, `ref_id` mission; the reputation reward is in `detail`.
     pub const CONTRACT_ACCEPTED: &str = "contract_accepted";
     /// A new objective notification: `subject` the text, `ref_id` mission, `item` objective.
@@ -37,6 +40,15 @@ pub mod kind {
     pub const LOGIN_CHARACTER: &str = "login_character";
     /// The client disconnected from the game server: `state` reason, `subject` nickname.
     pub const DISCONNECT: &str = "disconnect";
+    /// The server dropped the player's connection: `state` `logout` (the player asked to leave), `kicked_inactive`
+    /// (idle too long) or the raw reason; `ref_id` session. A logout ends every open mission without a log line.
+    pub const SERVER_LEFT: &str = "server_left";
+    /// The client finished loading a game mode: `state` `pu` (the persistent universe), `menu` (the front end) or the
+    /// game rules in lower case; `ref_id` the client session.
+    pub const GAME_MODE: &str = "game_mode";
+    /// The game quit cleanly: `state` `console` (quit from the menu), `user_closed` (window closed) or the raw reason.
+    /// A log that ends without one crashed.
+    pub const QUIT: &str = "quit";
     /// A shop purchase request: `subject` shop, `item` item, `ref_id` shop id; `detail` has `price` (the total in the
     /// currency) and `quantity`. The balance drops by `price` a fraction of a second later.
     pub const SHOP_BUY: &str = "shop_buy";
@@ -54,6 +66,8 @@ pub mod kind {
     pub const CLAIM_RESULT: &str = "claim_result";
     /// A refuel request notice: `state` `accepted` or `complete`.
     pub const REFUEL_REQUEST: &str = "refuel_request";
+    /// A blueprint was awarded: `subject` the blueprint name. The notification's mission id is always nil, so no `ref_id`.
+    pub const BLUEPRINT_RECEIVED: &str = "blueprint_received";
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -244,13 +258,16 @@ impl LogParser {
             "ObjectiveUpserted" => objective_upserted(body),
             "MissionEnded" => mission_ended(body),
             "EndMission" => mission_result(body),
+            "PlayerLeft" => mission_left(body),
             "SHUDEvent_OnNotification" => notification(body),
             "CWallet::ProcessClaimToNextStep" => insurance_claim(body),
             "EquipItem" => equip(body),
             "StoreItem" => store(body),
             "Boundary Violation" => boundary_violation(body),
             "AccountLoginCharacterStatus_Character" => login_character(body),
-            "Channel Disconnected" => disconnect(body),
+            "Channel Disconnected" => disconnect(body).or_else(|| server_left(body)),
+            "Context Establisher Done" => game_mode(body),
+            "SystemQuit" => quit(body),
             "Claim request sent" => claim_request(body),
             "RmTokenResponseClaim" => claim_result(body),
             t if t.ends_with("::SendStandardItemBuyRequest") || t.ends_with("::SendShopBuyRequest") => {
@@ -390,6 +407,19 @@ fn mission_result(body: &str) -> Option<LogEvent> {
     })
 }
 
+/// `Received PlayerLeft push message for: mission_id X - player_id Y`
+fn mission_left(body: &str) -> Option<LogEvent> {
+    let mut s = body;
+    let mission = take(&mut s, "mission_id ", " ")?;
+    let player = s.split_once("player_id ").map(|(_, p)| p.split_whitespace().next().unwrap_or(""));
+    Some(LogEvent {
+        kind: kind::MISSION_LEFT,
+        ref_id: guid(mission),
+        target: player.and_then(non_empty),
+        ..Default::default()
+    })
+}
+
 /// Notifications carry the interesting texts; the same text is logged again by `UpdateNotificationItem`, which is ignored.
 fn notification(body: &str) -> Option<LogEvent> {
     let mut s = body;
@@ -410,6 +440,13 @@ fn notification(body: &str) -> Option<LogEvent> {
             subject: non_empty(title.trim().trim_end_matches(':')),
             ref_id: mission,
             detail: Some(json!({ "reputation": reputation, "blueprint": blueprint }).to_string()),
+            ..Default::default()
+        });
+    }
+    if let Some(rest) = text.strip_prefix("Received Blueprint:") {
+        return Some(LogEvent {
+            kind: kind::BLUEPRINT_RECEIVED,
+            subject: non_empty(rest.trim().trim_end_matches(':').trim()),
             ..Default::default()
         });
     }
@@ -619,6 +656,78 @@ fn disconnect(body: &str) -> Option<LogEvent> {
     })
 }
 
+/// The server side of a disconnect the server started (`Remote Disconnect - ...`). The client writes no line of its
+/// own for these, so this is the only record of a logout or an inactivity kick.
+fn server_left(body: &str) -> Option<LogEvent> {
+    if !body.contains("hostType=\"Replicant\"") {
+        return None;
+    }
+    let mut s = body;
+    let cause = take(&mut s, "cause=", " ")?;
+    let reason = take(&mut s, "reason=\"", "\"")?;
+    let detail = reason.strip_prefix("Remote Disconnect")?.trim_start_matches([' ', '-']).trim();
+    let gamerules = take(&mut s, "gamerules=\"", "\"");
+    let session = take(&mut s, "session=", " ");
+    let lower = detail.to_ascii_lowercase();
+    let state = if lower.contains("player requested disconnect") {
+        "logout".to_string()
+    } else if lower.contains("player inactive") {
+        "kicked_inactive".to_string()
+    } else {
+        detail.to_string()
+    };
+    Some(LogEvent {
+        kind: kind::SERVER_LEFT,
+        state: non_empty(&state),
+        ref_id: session.and_then(non_empty),
+        detail: Some(json!({ "cause": cause, "reason": reason, "gamerules": gamerules }).to_string()),
+        ..Default::default()
+    })
+}
+
+/// The client's replication model finished loading a map: `SC_Default` is the universe, `SC_Frontend` the menu.
+/// The same step is logged again by the network establisher, which is ignored.
+fn game_mode(body: &str) -> Option<LogEvent> {
+    if !body.contains("establisher=\"CReplicationModel\"") {
+        return None;
+    }
+    let mut s = body;
+    let gamerules = take(&mut s, "gamerules=\"", "\"")?;
+    let session = take(&mut s, "sessionId=\"", "\"");
+    let state = match gamerules {
+        "SC_Default" => "pu".to_string(),
+        "SC_Frontend" => "menu".to_string(),
+        other => other.to_ascii_lowercase(),
+    };
+    Some(LogEvent {
+        kind: kind::GAME_MODE,
+        state: non_empty(&state),
+        ref_id: session.and_then(non_empty),
+        ..Default::default()
+    })
+}
+
+/// `CSystem::Quit invoked with - cause=30016, reason=Quit via console command, exitCode=0, ...`
+fn quit(body: &str) -> Option<LogEvent> {
+    let mut s = body;
+    let cause = take(&mut s, "cause=", ",");
+    let reason = take(&mut s, "reason=", ",")?.trim();
+    let exit_code = take(&mut s, "exitCode=", ",").and_then(|c| c.trim().parse::<i64>().ok());
+    let state = if reason.eq_ignore_ascii_case("Quit via console command") {
+        "console".to_string()
+    } else if reason.eq_ignore_ascii_case("User closed the application") {
+        "user_closed".to_string()
+    } else {
+        reason.to_string()
+    };
+    Some(LogEvent {
+        kind: kind::QUIT,
+        state: non_empty(&state),
+        detail: Some(json!({ "reason": reason, "exit_code": exit_code, "cause": cause }).to_string()),
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,6 +802,10 @@ mod tests {
         assert_eq!(result.state.as_deref(), Some("complete"));
         assert_eq!(result.item.as_deref(), Some("Mission Ended"));
         assert_eq!(result.target.as_deref(), Some("MrKraken"));
+
+        let left = one("<2026-12-19T13:47:29.623Z> [Notice] <PlayerLeft> Received PlayerLeft push message for: mission_id 471a9563-8f35-449b-9b43-db5b9f916c5e - player_id 204502569227 [Team_GameServices][Missions]");
+        assert_eq!(left.kind, kind::MISSION_LEFT);
+        assert_eq!((left.ref_id.as_deref(), left.target.as_deref()), (Some("471a9563-8f35-449b-9b43-db5b9f916c5e"), Some("204502569227")));
     }
 
     #[test]
@@ -773,6 +886,32 @@ mod tests {
         assert_eq!((d.subject.as_deref(), d.state.as_deref(), d.ref_id.as_deref()), (Some("MrKraken"), Some("DisconnectLight"), Some("117f17d0b4b0468b")));
         assert_eq!(detail(&d)["uptime_secs"], 161.79451);
         assert!(LogParser::new().parse_line(&client.replace("GameClient", "Replicant")).is_empty(), "only the client side is kept");
+    }
+
+    #[test]
+    fn logouts_kicks_game_modes_and_quits() {
+        let line = |reason: &str| format!("<2026-12-22T04:01:52.924Z> [Notice] <Channel Disconnected> cause=30016 reason=\"Remote Disconnect - {reason}\" frame=1207466 isRemote=1 viewState=eCVS_InGame map=\"megamap\" gamerules=\"SC_Default\" hostType=\"Replicant\" remoteAddr=192.0.2.1:64313 localAddr=0.0.0.0:64090 connection={{3, 1}} session=117f17d0b4b0468b node_id=814def9e-3f25-3657-088d-ed9acd4ba6bb nickname=\"MrKraken\" playerGEID=204502569227 uptime_secs=744.424683 [Team_Network][Network][Gateway][Disconnection]");
+        let logout = one(&line("Player requested disconnect"));
+        assert_eq!((logout.kind, logout.state.as_deref()), (kind::SERVER_LEFT, Some("logout")));
+        assert_eq!(logout.ref_id.as_deref(), Some("117f17d0b4b0468b"));
+        assert_eq!(one(&line("player inactive")).state.as_deref(), Some("kicked_inactive"));
+        assert_eq!(one(&line("Server shutting down")).state.as_deref(), Some("Server shutting down"));
+
+        let pu = one("<2026-12-21T22:17:26.069Z> [Notice] <Context Establisher Done> establisher=\"CReplicationModel\" runningTime=38.37 map=\"megamap\" gamerules=\"SC_Default\" sessionId=\"020f919b-1743-0349-a4dc-d2bf6c029b7d\" [Team_Network][Network][Replication][Loading][Persistence]");
+        assert_eq!((pu.kind, pu.state.as_deref()), (kind::GAME_MODE, Some("pu")));
+        assert_eq!(pu.ref_id.as_deref(), Some("020f919b-1743-0349-a4dc-d2bf6c029b7d"));
+        let menu = one("<2026-12-21T22:16:06.094Z> [Notice] <Context Establisher Done> establisher=\"CReplicationModel\" runningTime=2.757741 map=\"megamap\" gamerules=\"SC_Frontend\" sessionId=\"020f919b-1743-0349-a4dc-d2bf6c029b7d\" [Team_Network][Network][Replication][Loading][Persistence]");
+        assert_eq!(menu.state.as_deref(), Some("menu"));
+        assert!(
+            LogParser::new().parse_line("<2026-12-21T22:16:06.095Z> [Notice] <Context Establisher Done> establisher=\"Network\" runningTime=2.758071 map=\"megamap\" gamerules=\"SC_Frontend\" sessionId=\"117f17d0b4b0468b\" [Team_Network]").is_empty(),
+            "the network establisher repeats the step"
+        );
+
+        let quit = one("<2026-12-22T04:01:59.569Z> [Notice] <SystemQuit> CSystem::Quit invoked with - cause=30016, reason=Quit via console command, exitCode=0, thread id=34260, main thread id=34260 [Team_Unknown][System]");
+        assert_eq!((quit.kind, quit.state.as_deref()), (kind::QUIT, Some("console")));
+        assert_eq!(detail(&quit)["exit_code"], 0);
+        let closed = one("<2026-12-19T22:21:26.940Z> [Notice] <SystemQuit> CSystem::Quit invoked with - cause=30016, reason=User closed the application, exitCode=0, thread id=25812, main thread id=25812 [Team_Unknown][System]");
+        assert_eq!(closed.state.as_deref(), Some("user_closed"));
     }
 
     #[test]
@@ -862,5 +1001,24 @@ mod tests {
         let line = "<2026-04-06T09:55:04.341Z> [Notice] <MissionEnded> Received MissionEnded push message for: mission_id 41d0a0f4-968e-414e-b20d-0ef650fee0e0 - mission_state MISSION_STATE_COMPLETED [Team]";
         assert_eq!(one(line).line_hash, one(line).line_hash);
         assert_ne!(one(line).line_hash, one(&line.replace("COMPLETED", "FAILED")).line_hash);
+    }
+
+    #[test]
+    fn blueprint_awards_are_parsed_once() {
+        let nil = "MissionId: [00000000-0000-0000-0000-000000000000], ObjectiveId: [] [Team]";
+        let award = format!("<2026-12-19T09:10:00.095Z> [Notice] <SHUDEvent_OnNotification> Added notification \"Received Blueprint: Testudo Legs Turfwar: \" [45] to queue. New queue size: 1, {nil}");
+        let events = LogParser::new().parse_line(&award);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, kind::BLUEPRINT_RECEIVED);
+        assert_eq!(events[0].subject.as_deref(), Some("Testudo Legs Turfwar"));
+        assert_eq!(events[0].ref_id, None);
+
+        let quoted = award.replace("Testudo Legs Turfwar", "BR-2 \"Purgatory Camo\" Shotgun");
+        let events = LogParser::new().parse_line(&quoted);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].subject.as_deref(), Some("BR-2 \"Purgatory Camo\" Shotgun"));
+
+        let repeat = "<2026-12-19T09:10:00.102Z> [Notice] <UpdateNotificationItem> Notification \"Received Blueprint: Testudo Legs Turfwar: \"";
+        assert!(LogParser::new().parse_line(repeat).is_empty(), "repeats are ignored");
     }
 }

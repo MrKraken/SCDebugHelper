@@ -1,8 +1,9 @@
 import { useState } from "react";
-import type { StatsClientBuild, StatsContract, StatsSummary } from "../lib/tauri";
-import { formatDuration, formatSignedCredits, formatUtcDateTime } from "../lib/statsRange";
-import { Empty, KV, th } from "./StatsExtras";
+import { api, type StatsClientBuild, type StatsContract, type StatsContractGiver, type StatsSummary, type StatsTrack } from "../lib/tauri";
+import { formatDuration, formatSignedCredits, formatDateTime } from "../lib/statsRange";
+import { Empty, KV } from "./StatsExtras";
 import { Bars, Section, entryBars } from "./StatsParts";
+import { LocalTable, PagedTable } from "./StatsTable";
 
 const CONDITION_LABELS: Record<string, string> = {
     hungry: "Hungry",
@@ -77,145 +78,230 @@ export function SystemsSection({ summary }: { summary: StatsSummary }) {
 
 const OUTCOME_LABEL: Record<string, string> = {
     completed: "Completed",
-    expired: "Expired",
-    dropped: "Dropped / untracked",
-    abandoned: "Abandoned",
     failed: "Failed",
+    expired: "Expired",
+    abandoned: "Abandoned",
+    withdrawn: "Withdrawn",
+    lost: "Lost",
+    dropped: "Dropped / untracked",
 };
 
-function outcomeLabel(c: StatsContract): string {
-    return c.outcome ? OUTCOME_LABEL[c.outcome] : "Open";
+const CAUSE_LABEL: Record<string, string> = {
+    logout: "Logged out",
+    shard_change: "Changed shard",
+    not_carried_over: "Not restored on rejoin",
+    no_rejoin: "Not back in 15 min",
+    kicked_inactive: "AFK Kick",
+};
+
+const CAUSE_HINT: Record<string, string> = {
+    logout: "Logging out ends every open mission; the game writes nothing to Game.log for it",
+    shard_change: "Rejoined on a different shard, and the game did not bring the mission back",
+    not_carried_over: "Rejoined in time, but the game did not bring the mission back",
+    no_rejoin: "The game keeps open missions for 15 minutes after a crash or disconnect; you were not back in time",
+    kicked_inactive: "The server removed you for inactivity, which abandons open missions",
+};
+
+const TRACK_LINK_LABEL: Record<string, string> = {
+    ambiguous: "Several missions fit",
+    none: "No mission in Game.log",
+    legacy: "Recorded before missions",
+};
+
+function outcomeTone(outcome: string | null): string {
+    if (outcome === "completed") return "text-green-400";
+    if (outcome === "failed" || outcome === "expired" || outcome === "lost" || outcome === "abandoned") return "text-red-400";
+    return "";
+}
+
+/** The outcome, with what explains it (the cause, or until when an open mission can still be recovered) underneath. */
+function OutcomeCell({ c }: { c: StatsContract }) {
+    const note = (text: string) => <span className="block text-[11px] text-slate-500">{text}</span>;
+    if (!c.outcome) {
+        return (
+            <span title={c.at_risk_until_ms != null ? "You left the game. The mission is lost unless you are back in time and the game brings it back" : undefined}>
+                Open
+                {c.at_risk_until_ms != null && <span className="block text-[11px] text-amber-400">At risk until {formatDateTime(c.at_risk_until_ms)}</span>}
+            </span>
+        );
+    }
+    const cause = c.cause ? CAUSE_LABEL[c.cause] ?? c.cause : null;
+    const inferred = c.source === "inferred";
+    const title = [
+        c.ended_ms != null ? `Ended ${formatDateTime(c.ended_ms)}` : null,
+        c.cause ? CAUSE_HINT[c.cause] : null,
+        inferred ? "Worked out from when you left the game; Game.log has no result line for it" : null,
+        c.source === "telemetry" ? "From contract tracking, before missions were read from Game.log" : null,
+    ]
+        .filter(Boolean)
+        .join(". ");
+    return (
+        <span className={outcomeTone(c.outcome)} title={title || undefined}>
+            {OUTCOME_LABEL[c.outcome] ?? c.outcome}
+            {(cause || inferred) && note([cause, inferred ? "inferred" : null].filter(Boolean).join(" · "))}
+        </span>
+    );
+}
+
+function trackedCell(c: StatsContract) {
+    if (c.tracked_ms == null) {
+        return c.tracked_merged ? <span className="text-slate-600" title="Only tracked in an older recording that merged several missions">?</span> : <span className="text-slate-600">—</span>;
+    }
+    return (
+        <span title={c.tracked_merged ? "Leaves out tracking from an older recording that merged several missions" : undefined}>
+            {formatDuration(c.tracked_ms)}
+            {c.tracked_merged && "*"}
+        </span>
+    );
 }
 
 export function ContractsSection({ summary }: { summary: StatsSummary }) {
-    const { contracts, contract_stats: s, contract_givers: givers } = summary;
+    const { contract_stats: s, contract_givers: givers } = summary;
+    const total = s.completed + s.expired + s.dropped + s.abandoned + s.failed + s.withdrawn + s.lost + s.open;
     const [giver, setGiver] = useState<string | null>(null);
     const selected = giver !== null && givers.some((g) => g.giver_name === giver) ? giver : null;
-    const shown = selected === null ? contracts : contracts.filter((c) => c.giver_name === selected);
     const toggle = (name: string) => setGiver(selected === name ? null : name);
+    const tone = (n: number, color: string) => (n > 0 ? color : "");
+    const lostHint =
+        s.lost_causes.length > 0
+            ? s.lost_causes.map((c) => `${c.count} ${CAUSE_LABEL[c.key] ?? (c.key || "unknown")}`).join(", ")
+            : "The game drops open missions when you log out, change shard, or are not back within 15 minutes of a crash";
     return (
         <Section
             title="Contracts"
-            hint="Completed, abandoned and failed are confirmed by Game.log when it was read; otherwise completed means every objective was done when tracking ended"
+            hint="Every mission accepted, from Game.log. Lost means the game dropped it when you left; giver, progress and tracked time come from contract tracking when the mission was tracked"
         >
-            {contracts.length === 0 ? (
-                <p className="text-xs text-slate-600">No contracts were tracked in this range.</p>
+            {total === 0 ? (
+                <p className="text-xs text-slate-600">No missions in this range. They are read from Game.log while the game runs and recording is on.</p>
             ) : (
                 <>
                     <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
                         <div className="space-y-1.5">
                             <KV label="Completed" value={String(s.completed)} tone={s.completed > 0 ? "good" : undefined} />
-                            <KV label="Expired" value={String(s.expired)} tone={s.expired > 0 ? "bad" : undefined} />
-                        </div>
-                        <div className="space-y-1.5">
-                            <KV label="Abandoned" value={String(s.abandoned)} hint="Game.log said the mission was abandoned" />
                             <KV label="Failed" value={String(s.failed)} tone={s.failed > 0 ? "bad" : undefined} />
                         </div>
                         <div className="space-y-1.5">
-                            <KV label="Dropped" value={String(s.dropped)} hint="Untracked or another contract was tracked, and Game.log has no result for it" />
-                            <KV label="Open" value={String(s.open)} hint="Still tracked, or the recording ended first" />
+                            <KV label="Lost" value={String(s.lost)} tone={s.lost > 0 ? "bad" : undefined} hint={lostHint} />
+                            <KV label="Expired" value={String(s.expired)} tone={s.expired > 0 ? "bad" : undefined} hint="The contract's own time ran out" />
                         </div>
                         <div className="space-y-1.5">
-                            <KV label="Avg time to finish" value={s.completed > 0 ? formatDuration(s.completed_avg_ms) : "—"} hint="Tracked time of completed contracts" />
-                            <KV label="Total tracked" value={formatDuration(s.tracked_ms)} />
+                            <KV label="Abandoned" value={String(s.abandoned)} />
+                            <KV label="Withdrawn" value={String(s.withdrawn)} hint="The giver withdrew the contract" />
+                        </div>
+                        <div className="space-y-1.5">
+                            <KV label="Open" value={String(s.open)} hint="No result yet" />
+                            <KV label="Avg time to complete" value={s.completed > 0 ? formatDuration(s.completed_avg_ms) : "—"} hint="From acceptance to completion" />
                         </div>
                     </div>
-                    {givers.length > 0 && (
-                        <div>
-                            <h3 className="text-[11px] uppercase tracking-wider text-slate-600 mb-1">By mission giver</h3>
-                            <table className="w-full text-xs">
-                                <thead className="text-left text-slate-600">
-                                    <tr>
-                                        <th className={th}>Giver</th>
-                                        <th className={th}>Contracts</th>
-                                        <th className={th}>Completed</th>
-                                        <th className={th}>Expired</th>
-                                        <th className={th}>Failed</th>
-                                        <th className={th}>Abandoned</th>
-                                        <th className={th}>Dropped</th>
-                                        <th className={th}>Open</th>
-                                        <th className={th}>Avg to finish</th>
-                                        <th className="py-1 font-normal">Payout</th>
-                                    </tr>
-                                </thead>
-                                <tbody className="text-slate-300">
-                                    {givers.map((g) => (
-                                        <tr
-                                            key={g.giver_name}
-                                            onClick={() => toggle(g.giver_name)}
-                                            title={selected === g.giver_name ? "Show every giver" : "Show only this giver's contracts"}
-                                            className={`border-t border-surface-700 cursor-pointer hover:bg-surface-800 ${selected === g.giver_name ? "bg-surface-800" : ""}`}
-                                        >
-                                            <td className="py-1 pr-2">{g.giver_name || "—"}</td>
-                                            <td className="py-1 pr-2 tabular-nums">{g.total}</td>
-                                            <td className={`py-1 pr-2 tabular-nums ${g.completed > 0 ? "text-green-400" : ""}`}>{g.completed}</td>
-                                            <td className={`py-1 pr-2 tabular-nums ${g.expired > 0 ? "text-red-400" : ""}`}>{g.expired}</td>
-                                            <td className={`py-1 pr-2 tabular-nums ${g.failed > 0 ? "text-red-400" : ""}`}>{g.failed}</td>
-                                            <td className="py-1 pr-2 tabular-nums">{g.abandoned}</td>
-                                            <td className="py-1 pr-2 tabular-nums">{g.dropped}</td>
-                                            <td className="py-1 pr-2 tabular-nums">{g.open}</td>
-                                            <td className="py-1 pr-2 tabular-nums">{g.completed > 0 ? formatDuration(g.completed_avg_ms) : "—"}</td>
-                                            <td className="py-1 tabular-nums text-green-400">
-                                                {g.payout != null ? formatSignedCredits(g.payout) : <span className="text-slate-600">—</span>}
-                                            </td>
-                                        </tr>
-                                    ))}
-                                </tbody>
-                            </table>
-                        </div>
+                    {s.dropped > 0 && (
+                        <p className="text-xs text-slate-500">{s.dropped} tracked contracts were dropped without a known result (recorded before missions were read from Game.log).</p>
                     )}
+                    <p className="text-xs text-slate-500">Contract tracking: {formatDuration(s.tracked_ms)} in this range.</p>
+                    <LocalTable<StatsContractGiver>
+                        id="contract-givers"
+                        title="By mission giver"
+                        items={givers}
+                        rowKey={(g) => g.giver_name}
+                        onRowClick={(g) => toggle(g.giver_name)}
+                        rowTitle={(g) => (selected === g.giver_name ? "Show every giver" : "Show only this giver's missions")}
+                        rowClass={(g) => (selected === g.giver_name ? "!bg-surface-600/50" : "")}
+                        columns={[
+                            { header: "Giver", cell: (g) => g.giver_name || <span className="text-slate-500" title="Givers are only known for missions the telemetry tracked">Not tracked</span> },
+                            { header: "Missions", cell: (g) => g.total, className: "tabular-nums" },
+                            { header: "Completed", cell: (g) => <span className={tone(g.completed, "text-green-400")}>{g.completed}</span>, className: "tabular-nums" },
+                            { header: "Failed", cell: (g) => <span className={tone(g.failed, "text-red-400")}>{g.failed}</span>, className: "tabular-nums" },
+                            { header: "Lost", cell: (g) => <span className={tone(g.lost, "text-red-400")}>{g.lost}</span>, className: "tabular-nums" },
+                            { header: "Expired", cell: (g) => <span className={tone(g.expired, "text-red-400")}>{g.expired}</span>, className: "tabular-nums" },
+                            { header: "Abandoned", cell: (g) => g.abandoned, className: "tabular-nums" },
+                            { header: "Withdrawn", cell: (g) => g.withdrawn, className: "tabular-nums" },
+                            { header: "Open", cell: (g) => g.open, className: "tabular-nums" },
+                            { header: "Avg to complete", cell: (g) => (g.completed > 0 ? formatDuration(g.completed_avg_ms) : "—"), className: "tabular-nums" },
+                            {
+                                header: "Payout",
+                                cell: (g) => (g.payout != null ? formatSignedCredits(g.payout) : <span className="text-slate-600">—</span>),
+                                className: "tabular-nums text-green-400",
+                            },
+                        ]}
+                    />
                     {selected !== null && (
                         <p className="text-xs text-slate-500">
-                            Showing {shown.length} contract{shown.length === 1 ? "" : "s"} from {selected || "an unnamed giver"}.{" "}
+                            Only missions from {selected || "givers that were not tracked"}.{" "}
                             <button type="button" className="text-sky-400 hover:underline" onClick={() => setGiver(null)}>
                                 Show all
                             </button>
                         </p>
                     )}
-                    <table className="w-full text-xs">
-                        <thead className="text-left text-slate-600">
-                            <tr>
-                                <th className={th}>Title</th>
-                                <th className={th}>Giver</th>
-                                <th className={th}>Outcome</th>
-                                <th className={th}>Objectives</th>
-                                <th className={th}>Payout</th>
-                                <th className={th}>Tracked for</th>
-                                <th className="py-1 font-normal">First tracked</th>
-                            </tr>
-                        </thead>
-                        <tbody className="text-slate-300">
-                            {shown.map((c) => (
-                                <tr key={`${c.contract_id}-${c.player ?? ""}`} className="border-t border-surface-700">
-                                    <td className="py-1 pr-2" title={c.contract_id}>{c.title || "—"}</td>
-                                    <td className="py-1 pr-2">
+                    <PagedTable<StatsContract>
+                        id="contracts"
+                        load={(q, limit) => api.getStatsTable<StatsContract>(q, { table: "contracts", giver: selected }, limit)}
+                        deps={[selected]}
+                        rowKey={(c, i) => c.mission_id ?? `${c.title}-${c.accepted_ms}-${i}`}
+                        columns={[
+                            { header: "Title", cell: (c) => <span title={c.mission_id ?? undefined}>{c.title || "—"}</span>, className: "min-w-[16rem]" },
+                            {
+                                header: "Giver",
+                                cell: (c) =>
+                                    c.giver_name ? (
                                         <button
                                             type="button"
                                             className="text-left hover:text-sky-400"
-                                            title="Show only this giver's contracts"
-                                            onClick={() => toggle(c.giver_name)}
+                                            title="Show only this giver's missions"
+                                            onClick={() => toggle(c.giver_name ?? "")}
                                         >
-                                            {c.giver_name || "—"}
+                                            {c.giver_name}
                                         </button>
-                                    </td>
-                                    <td
-                                        className={`py-1 pr-2 whitespace-nowrap ${c.outcome === "completed" ? "text-green-400" : c.outcome === "expired" || c.outcome === "failed" ? "text-red-400" : ""}`}
-                                    >
-                                        {outcomeLabel(c)}
-                                    </td>
-                                    <td className="py-1 pr-2 tabular-nums">
-                                        {c.objectives_total ? `${c.objectives_completed ?? 0} / ${c.objectives_total}` : "—"}
-                                    </td>
-                                    <td className="py-1 pr-2 tabular-nums text-green-400">
-                                        {c.payout != null ? formatSignedCredits(c.payout) : <span className="text-slate-600">—</span>}
-                                    </td>
-                                    <td className="py-1 pr-2 tabular-nums">{formatDuration(c.last_seen_ms - c.first_seen_ms)}</td>
-                                    <td className="py-1 whitespace-nowrap">{formatUtcDateTime(c.first_seen_ms)}</td>
-                                </tr>
-                            ))}
-                        </tbody>
-                    </table>
+                                    ) : (
+                                        <span className="text-slate-600">—</span>
+                                    ),
+                            },
+                            { header: "Outcome", cell: (c) => <OutcomeCell c={c} />, className: "whitespace-nowrap" },
+                            { header: "Objectives", cell: (c) => (c.objectives_total ? `${c.objectives_completed ?? 0} / ${c.objectives_total}` : "—"), className: "tabular-nums whitespace-nowrap" },
+                            {
+                                header: "Payout",
+                                cell: (c) => (c.payout != null ? formatSignedCredits(c.payout) : <span className="text-slate-600">—</span>),
+                                className: "tabular-nums text-green-400",
+                            },
+                            { header: "Tracked for", cell: trackedCell, className: "tabular-nums whitespace-nowrap" },
+                            { header: "Accepted", cell: (c) => formatDateTime(c.accepted_ms), className: "whitespace-nowrap" },
+                        ]}
+                    />
                 </>
+            )}
+            {s.unmatched_tracks > 0 && (
+                <details className="space-y-2">
+                    <summary className="cursor-pointer text-xs text-slate-500 hover:text-slate-300">
+                        {s.unmatched_tracks} tracked contracts not matched to a mission
+                    </summary>
+                    <p className="text-xs text-slate-600">
+                        Contract tracking that could not be tied to exactly one Game.log mission. Two missions with the same title at the same time are left
+                        unmatched rather than guessed.
+                    </p>
+                    <PagedTable<StatsTrack>
+                        id="unmatched-tracks"
+                        load={(q, limit) => api.getStatsTable<StatsTrack>(q, { table: "unmatched_tracks" }, limit)}
+                        rowKey={(t, i) => `${t.contract_id}-${t.start_ms}-${i}`}
+                        columns={[
+                            { header: "Title", cell: (t) => <span title={t.contract_id}>{t.title || "—"}</span>, className: "min-w-[16rem]" },
+                            { header: "Giver", cell: (t) => t.giver_name || "—" },
+                            {
+                                header: "Why",
+                                cell: (t) =>
+                                    t.legacy === "merged" ? (
+                                        <span title="An older recording merged every sighting of this contract id, across sessions">Merged by an older recording</span>
+                                    ) : (
+                                        TRACK_LINK_LABEL[t.link ?? ""] ?? "Not checked yet"
+                                    ),
+                            },
+                            { header: "Objectives", cell: (t) => (t.objectives_total ? `${t.objectives_completed ?? 0} / ${t.objectives_total}` : "—"), className: "tabular-nums whitespace-nowrap" },
+                            {
+                                header: "Tracked for",
+                                cell: (t) => (t.legacy === "merged" ? <span className="text-slate-600">?</span> : formatDuration(t.end_ms - t.start_ms)),
+                                className: "tabular-nums whitespace-nowrap",
+                            },
+                            { header: "Started", cell: (t) => formatDateTime(t.start_ms), className: "whitespace-nowrap" },
+                        ]}
+                    />
+                </details>
             )}
         </Section>
     );
@@ -231,35 +317,26 @@ export function ClientSection({ summary }: { summary: StatsSummary }) {
             {summary.client.length === 0 ? (
                 <Empty />
             ) : (
-                <table className="w-full text-xs">
-                    <thead className="text-left text-slate-600">
-                        <tr>
-                            <th className={th}>Build</th>
-                            <th className={th}>FPS avg (low)</th>
-                            <th className={th}>Frame avg / worst</th>
-                            <th className={th}>Main / render / GPU</th>
-                            <th className="py-1 font-normal">VRAM peak</th>
-                        </tr>
-                    </thead>
-                    <tbody className="text-slate-300">
-                        {summary.client.map((b) => (
-                            <tr key={`${b.channel}-${b.branch}-${b.p4_change}`} className="border-t border-surface-700">
-                                <td className="py-1 pr-2">{buildLabel(b)}</td>
-                                <td className="py-1 pr-2 tabular-nums">
-                                    {b.fps_avg.toFixed(0)} ({b.fps_min === null ? "—" : b.fps_min.toFixed(0)})
-                                </td>
-                                <td className="py-1 pr-2 tabular-nums">{ms(b.frame_ms_avg)} / {ms(b.frame_ms_max)}</td>
-                                <td className="py-1 pr-2 tabular-nums">
-                                    {b.main_ms_avg.toFixed(1)} / {b.render_ms_avg.toFixed(1)} / {b.gpu_ms_avg.toFixed(1)} ms
-                                </td>
-                                <td className="py-1 tabular-nums">
-                                    {b.vram_max_mb.toFixed(0)}
-                                    {b.vram_budget_mb > 0 ? ` / ${b.vram_budget_mb.toFixed(0)}` : ""} MB
-                                </td>
-                            </tr>
-                        ))}
-                    </tbody>
-                </table>
+                <LocalTable<StatsClientBuild>
+                    id="client-builds"
+                    items={summary.client}
+                    rowKey={(b) => `${b.channel}-${b.branch}-${b.p4_change}`}
+                    columns={[
+                        { header: "Build", cell: buildLabel },
+                        { header: "FPS avg (low)", cell: (b) => `${b.fps_avg.toFixed(0)} (${b.fps_min === null ? "—" : b.fps_min.toFixed(0)})`, className: "tabular-nums" },
+                        { header: "Frame avg / worst", cell: (b) => `${ms(b.frame_ms_avg)} / ${ms(b.frame_ms_max)}`, className: "tabular-nums" },
+                        {
+                            header: "Main / render / GPU",
+                            cell: (b) => `${b.main_ms_avg.toFixed(1)} / ${b.render_ms_avg.toFixed(1)} / ${b.gpu_ms_avg.toFixed(1)} ms`,
+                            className: "tabular-nums",
+                        },
+                        {
+                            header: "VRAM peak",
+                            cell: (b) => `${b.vram_max_mb.toFixed(0)}${b.vram_budget_mb > 0 ? ` / ${b.vram_budget_mb.toFixed(0)}` : ""} MB`,
+                            className: "tabular-nums",
+                        },
+                    ]}
+                />
             )}
         </Section>
     );

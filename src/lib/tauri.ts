@@ -1,6 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { StatsIdentities, StatsQuery, StatsSummary } from "./statsTypes";
+import type {
+    StatsIdentities,
+    StatsImportResult,
+    StatsMoneyTransaction,
+    StatsPage,
+    StatsQuery,
+    StatsShipSort,
+    StatsShipVehicle,
+    StatsSummary,
+    StatsTableRequest,
+    StatsWipe,
+} from "./statsTypes";
 
 export * from "./statsTypes";
 
@@ -25,6 +36,10 @@ export interface Settings {
     micro_pinned: boolean;
     micro_open: boolean;
     open_main_on_launch: boolean;
+    /** What the main window's X does. */
+    close_behaviour: "tray" | "quit";
+    /** Opt-in: ask GitHub for the latest release at launch. */
+    check_updates: boolean;
 
     /** Main-window zoom in percent (60–200). */
     ui_scale: number;
@@ -92,6 +107,15 @@ export interface LogLine {
     text: string;
 }
 
+export interface UpdateInfo {
+    version: string;
+    url: string;
+}
+
+/** Fires after every update check; null means up to date. */
+export const onUpdateAvailable = (cb: (u: UpdateInfo | null) => void): Promise<UnlistenFn> =>
+    listen<UpdateInfo | null>("update:available", (e) => cb(e.payload));
+
 export const onTelemetryState = (cb: (s: TelemetrySnapshot) => void): Promise<UnlistenFn> =>
     listen<TelemetrySnapshot>("telemetry:state", (e) => cb(e.payload));
 export const onSettingsChanged = (cb: (s: Settings) => void): Promise<UnlistenFn> =>
@@ -118,6 +142,19 @@ export const api = {
 
     getStatsStatus: () => invoke<StatsStatus>("get_stats_status"),
     getStatsSummary: (query: StatsQuery) => invoke<StatsSummary>("get_stats_summary", { query }),
+    getStatsShipVehicles: (query: StatsQuery, sort: StatsShipSort, descending: boolean, limit: number) =>
+        invoke<StatsPage<StatsShipVehicle>>("get_stats_ship_vehicles", { query, sort, descending, limit }),
+    getStatsTable: <T>(query: StatsQuery, request: StatsTableRequest, limit: number) =>
+        invoke<StatsPage<T>>("get_stats_table", { query, request, limit }),
+    getStatsMoneyTransactions: (query: StatsQuery, backend: string | null, limit: number) =>
+        invoke<StatsPage<StatsMoneyTransaction>>("get_stats_money_transactions", { query, backend, limit }),
     getStatsIdentities: () => invoke<StatsIdentities>("get_stats_identities"),
+    importLogBackups: () => invoke<StatsImportResult>("import_log_backups"),
+    recordWipe: (wipe: Omit<StatsWipe, "id">) => invoke<number>("record_wipe", { wipe: { id: 0, ...wipe } }),
+    deleteWipe: (id: number) => invoke<void>("delete_wipe", { id }),
     clearStats: () => invoke<void>("clear_stats"),
+
+    checkForUpdates: () => invoke<UpdateInfo | null>("check_for_updates"),
+    getUpdateInfo: () => invoke<UpdateInfo | null>("get_update_info"),
+    openReleasePage: () => invoke<void>("open_release_page"),
 };

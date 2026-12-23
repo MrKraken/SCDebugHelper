@@ -1,13 +1,11 @@
 //! The Game.log section of the stats summary: kills, vehicle losses, missions, zones and sessions, read from
 //! `log_events` (schema v5).
 
-use crate::query::{Query, err, event_filter};
+use crate::query::{Page, Query, err, event_filter, paged};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
 const TOP: i64 = 15;
-const RECENT: i64 = 40;
-const SESSIONS: i64 = 10;
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct Count {
@@ -58,7 +56,24 @@ pub struct LogMissions {
     pub reputation: i64,
     /// Missions that ended, by state (`completed`, `failed`, `abandoned`, ...).
     pub ended: Vec<Count>,
-    pub contracts: Vec<LogContract>,
+}
+
+/// One blueprint award.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct BlueprintEntry {
+    pub at_ms: i64,
+    pub name: String,
+    /// The game channel (`LIVE`, `PTU`, ...) it was received on.
+    pub channel: Option<String>,
+    pub player: Option<String>,
+    /// Received before a recorded blueprint wipe. Only present when pre-wipe data was asked for.
+    pub pre_wipe: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct LogBlueprints {
+    /// Awards in the range (the table itself is fetched a page at a time).
+    pub total: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -77,6 +92,8 @@ pub struct LogEventEntry {
     pub item: Option<String>,
     pub zone: Option<String>,
     pub state: Option<String>,
+    /// The game channel (`LIVE`, `PTU`, ...) the event was recorded under.
+    pub channel: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -85,14 +102,13 @@ pub struct GameLog {
     pub deaths: LogDeaths,
     pub vehicles: LogVehicles,
     pub missions: LogMissions,
+    pub blueprints: LogBlueprints,
     /// Zones entered (armistice, jurisdictions, private property), most visited first.
     pub zones: Vec<Count>,
     pub insurance_claims: i64,
     pub disconnects: i64,
-    /// Newest first.
-    pub sessions: Vec<LogSession>,
-    /// Newest first.
-    pub recent: Vec<LogEventEntry>,
+    /// Game sessions started in the range.
+    pub session_count: i64,
 }
 
 fn counts(conn: &Connection, q: &Query, select: &str, extra: &str) -> Result<Vec<Count>, String> {
@@ -158,64 +174,81 @@ fn vehicles(conn: &Connection, q: &Query) -> Result<LogVehicles, String> {
     })
 }
 
+/// The game announces a mission again (same mission id) when it survives a reconnect; only the first announcement in
+/// the range is an acceptance.
+const FIRST_ACCEPT: &str = "kind = 'contract_accepted' AND (ref_id IS NULL OR id = (SELECT MIN(f.id) FROM log_events f
+     WHERE f.kind = 'contract_accepted' AND f.ref_id = log_events.ref_id AND f.at_ms >= ?1 AND f.at_ms < ?2))";
+
 fn missions(conn: &Connection, q: &Query) -> Result<LogMissions, String> {
-    let sql = format!(
-        "SELECT subject, COUNT(*), COALESCE(SUM(json_extract(detail, '$.reputation')), 0) FROM log_events
-         WHERE kind = 'contract_accepted' AND subject IS NOT NULL AND {} GROUP BY subject
-         ORDER BY COUNT(*) DESC, subject LIMIT {TOP}",
-        event_filter(q)
-    );
-    let mut stmt = conn.prepare(&sql).map_err(err)?;
-    let rows = stmt
-        .query_map(params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], |r| {
-            Ok(LogContract { title: r.get(0)?, accepted: r.get(1)?, reputation: r.get(2)? })
-        })
-        .map_err(err)?;
     Ok(LogMissions {
-        accepted: scalar(conn, q, "COUNT(*)", "kind = 'contract_accepted'")?,
-        reputation: scalar(conn, q, "SUM(json_extract(detail, '$.reputation'))", "kind = 'contract_accepted'")?,
+        accepted: scalar(conn, q, "COUNT(*)", FIRST_ACCEPT)?,
+        reputation: scalar(conn, q, "SUM(json_extract(detail, '$.reputation'))", FIRST_ACCEPT)?,
         ended: counts(conn, q, "state", "kind = 'mission_end'")?,
-        contracts: rows.collect::<Result<_, _>>().map_err(err)?,
     })
 }
 
-fn sessions(conn: &Connection, q: &Query) -> Result<Vec<LogSession>, String> {
+/// Contracts accepted, by title, most accepted first. Re-announcements of a mission are not counted again.
+pub(crate) fn accepted_contracts(conn: &Connection, q: &Query, limit: i64) -> Result<Page<LogContract>, String> {
     let sql = format!(
-        "SELECT at_ms, subject, state FROM log_events WHERE kind = 'session_start' AND {} ORDER BY at_ms DESC LIMIT {SESSIONS}",
+        "SELECT subject, COUNT(*), COALESCE(SUM(json_extract(detail, '$.reputation')), 0) FROM log_events
+         WHERE {FIRST_ACCEPT} AND subject IS NOT NULL AND {} GROUP BY subject
+         ORDER BY COUNT(*) DESC, subject",
         event_filter(q)
     );
-    let mut stmt = conn.prepare(&sql).map_err(err)?;
-    let rows = stmt
-        .query_map(params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], |r| {
-            Ok(LogSession { at_ms: r.get(0)?, build: r.get(1)?, environment: r.get(2)? })
-        })
-        .map_err(err)?;
-    rows.collect::<Result<_, _>>().map_err(err)
+    paged(conn, &sql, params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], limit, |r| {
+        Ok(LogContract { title: r.get(0)?, accepted: r.get(1)?, reputation: r.get(2)? })
+    })
 }
 
-fn recent(conn: &Connection, q: &Query) -> Result<Vec<LogEventEntry>, String> {
+/// Blueprint awards, newest first. Rows from before a wipe are marked when pre-wipe data was asked for.
+pub(crate) fn blueprint_list(conn: &Connection, q: &Query, limit: i64) -> Result<Page<BlueprintEntry>, String> {
     let sql = format!(
-        "SELECT at_ms, kind, subject, target, item, zone, state FROM log_events
-         WHERE (kind IN ('vehicle_destroyed', 'mission_end', 'contract_accepted')
-                OR (kind = 'kill' AND (target = player OR subject = player))) AND {}
-         ORDER BY at_ms DESC, id DESC LIMIT {RECENT}",
+        "SELECT at_ms, subject, channel, player, {} FROM log_events
+         WHERE kind = 'blueprint_received' AND subject IS NOT NULL AND {} AND {}
+         ORDER BY at_ms DESC, id DESC",
+        q.pre_wipe_expr("log_events", "blueprints"),
+        event_filter(q),
+        q.wipe_clause("log_events", "blueprints")
+    );
+    paged(conn, &sql, params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], limit, |r| {
+        Ok(BlueprintEntry { at_ms: r.get(0)?, name: r.get(1)?, channel: r.get(2)?, player: r.get(3)?, pre_wipe: r.get(4)? })
+    })
+}
+
+/// Game sessions started, newest first.
+pub(crate) fn session_list(conn: &Connection, q: &Query, limit: i64) -> Result<Page<LogSession>, String> {
+    let sql = format!(
+        "SELECT at_ms, subject, state FROM log_events WHERE kind = 'session_start' AND {} ORDER BY at_ms DESC, id DESC",
         event_filter(q)
     );
-    let mut stmt = conn.prepare(&sql).map_err(err)?;
-    let rows = stmt
-        .query_map(params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], |r| {
-            Ok(LogEventEntry {
-                at_ms: r.get(0)?,
-                kind: r.get(1)?,
-                subject: r.get(2)?,
-                target: r.get(3)?,
-                item: r.get(4)?,
-                zone: r.get(5)?,
-                state: r.get(6)?,
-            })
+    paged(conn, &sql, params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], limit, |r| {
+        Ok(LogSession { at_ms: r.get(0)?, build: r.get(1)?, environment: r.get(2)? })
+    })
+}
+
+/// The player's kills and deaths, vehicle losses, missions and blueprint awards, newest first.
+pub(crate) fn recent_events(conn: &Connection, q: &Query, limit: i64) -> Result<Page<LogEventEntry>, String> {
+    let sql = format!(
+        "SELECT at_ms, kind, subject, target, item, zone, state, channel FROM log_events
+         WHERE (kind IN ('vehicle_destroyed', 'mission_end', 'contract_accepted')
+                OR (kind = 'blueprint_received' AND {})
+                OR (kind = 'kill' AND (target = player OR subject = player))) AND {}
+         ORDER BY at_ms DESC, id DESC",
+        q.wipe_clause("log_events", "blueprints"),
+        event_filter(q)
+    );
+    paged(conn, &sql, params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], limit, |r| {
+        Ok(LogEventEntry {
+            at_ms: r.get(0)?,
+            kind: r.get(1)?,
+            subject: r.get(2)?,
+            target: r.get(3)?,
+            item: r.get(4)?,
+            zone: r.get(5)?,
+            state: r.get(6)?,
+            channel: r.get(7)?,
         })
-        .map_err(err)?;
-    rows.collect::<Result<_, _>>().map_err(err)
+    })
 }
 
 /// Summarises the Game.log events for the page's filters and range.
@@ -225,11 +258,18 @@ pub(crate) fn game_log(conn: &Connection, q: &Query) -> Result<GameLog, String> 
         deaths: deaths(conn, q)?,
         vehicles: vehicles(conn, q)?,
         missions: missions(conn, q)?,
+        blueprints: LogBlueprints {
+            total: scalar(
+                conn,
+                q,
+                "COUNT(*)",
+                &format!("kind = 'blueprint_received' AND subject IS NOT NULL AND {}", q.wipe_clause("log_events", "blueprints")),
+            )?,
+        },
         zones: counts(conn, q, "subject", "kind = 'zone_change' AND state = 'entered'")?,
         insurance_claims: scalar(conn, q, "COUNT(*)", "kind = 'insurance_claim'")?,
         disconnects: scalar(conn, q, "COUNT(*)", "kind = 'disconnect'")?,
-        sessions: sessions(conn, q)?,
-        recent: recent(conn, q)?,
+        session_count: scalar(conn, q, "COUNT(*)", "kind = 'session_start'")?,
     })
 }
 
@@ -246,6 +286,92 @@ mod tests {
         q.to_ms = i64::MAX / 2;
         q.player = player.map(str::to_string);
         q
+    }
+
+    #[test]
+    fn blueprint_awards_are_counted_per_channel() {
+        let path = temp_db("log_blueprints");
+        let conn = db::open(&path).unwrap();
+        let line = |name: &str, t: &str| {
+            format!("<2026-12-19T{t}Z> [Notice] <SHUDEvent_OnNotification> Added notification \"Received Blueprint: {name}: \" [45] to queue. New queue size: 1, MissionId: [00000000-0000-0000-0000-000000000000], ObjectiveId: [] [Team]")
+        };
+        let mut parser = LogParser::new();
+        let record = |channel: &str, l: String, parser: &mut LogParser| {
+            let context = LogContext { player: Some("Pilot".into()), channel: Some(channel.into()), ..Default::default() };
+            for e in parser.parse_line(&l) {
+                db::record_log_event(&conn, &e, &context).unwrap();
+            }
+        };
+        record("LIVE", line("Testudo Legs", "09:00:00.000"), &mut parser);
+        record("LIVE", line("Testudo Legs", "09:05:00.000"), &mut parser);
+        record("PTU", line("Gallant Rifle", "09:06:00.000"), &mut parser);
+        drop(conn);
+
+        let read = crate::query::open_read(&path).unwrap().unwrap();
+        let all = blueprint_list(&read, &range(Some("Pilot")), 100).unwrap();
+        let names: Vec<_> = all.rows.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["Gallant Rifle", "Testudo Legs", "Testudo Legs"], "newest first, repeats kept");
+        assert_eq!(all.rows[0].channel.as_deref(), Some("PTU"));
+        assert_eq!(game_log(&read, &range(Some("Pilot"))).unwrap().blueprints.total, 3);
+        assert_eq!(recent_events(&read, &range(Some("Pilot")), 100).unwrap().rows[0].channel.as_deref(), Some("PTU"));
+        let trimmed = blueprint_list(&read, &range(Some("Pilot")), 2).unwrap();
+        assert_eq!((trimmed.rows.len(), trimmed.total), (2, 3), "the total counts what the limit left out");
+
+        let mut q = range(Some("Pilot"));
+        q.channel = Some("LIVE".into());
+        assert_eq!(blueprint_list(&read, &q, 100).unwrap().rows.len(), 2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_blueprint_wipe_only_breaks_its_own_backend() {
+        use crate::wipes::{Wipe, record_wipe};
+        let path = temp_db("log_blueprint_wipe");
+        let conn = db::open(&path).unwrap();
+        let line = |name: &str, t: &str| {
+            format!("<2026-12-19T{t}Z> [Notice] <SHUDEvent_OnNotification> Added notification \"Received Blueprint: {name}: \" [45] to queue. New queue size: 1, MissionId: [00000000-0000-0000-0000-000000000000], ObjectiveId: [] [Team]")
+        };
+        let mut parser = LogParser::new();
+        let mut at = |channel: &str, name: &str, t: &str| {
+            let context = LogContext { player: Some("Pilot".into()), channel: Some(channel.into()), ..Default::default() };
+            for e in parser.parse_line(&line(name, t)) {
+                db::record_log_event(&conn, &e, &context).unwrap();
+                return e.at_ms;
+            }
+            unreachable!()
+        };
+        let before = at("PTU", "Old PTU", "09:00:00.000");
+        at("LIVE", "Live Before", "09:01:00.000");
+        let wipe_at = before + 90_000;
+        at("PTU", "New PTU", "09:03:00.000");
+        record_wipe(
+            &conn,
+            &Wipe { id: 0, player: "Pilot".into(), backend: "PTU".into(), at_ms: wipe_at, auec: false, rep: false, blueprints: true },
+            0,
+        )
+        .unwrap();
+        drop(conn);
+
+        let read = crate::query::open_read(&path).unwrap().unwrap();
+        let names = |q: &Query| {
+            blueprint_list(&read, q, 100).unwrap().rows.iter().map(|b| (b.name.clone(), b.pre_wipe)).collect::<Vec<_>>()
+        };
+        let clamped = names(&range(Some("Pilot")));
+        assert_eq!(clamped, [("New PTU".to_string(), false), ("Live Before".to_string(), false)], "PTU history before the wipe is gone; LIVE is untouched");
+
+        let mut all = range(Some("Pilot"));
+        all.include_pre_wipe = true;
+        let shown = names(&all);
+        assert_eq!(
+            shown,
+            [("New PTU".to_string(), false), ("Live Before".to_string(), false), ("Old PTU".to_string(), true)],
+            "pre-wipe rows come back, flagged"
+        );
+
+        let mut ended_before = range(Some("Pilot"));
+        ended_before.to_ms = wipe_at - 1;
+        assert!(names(&ended_before).iter().any(|(n, _)| n == "Old PTU"), "a range that ends before the wipe still shows it");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
@@ -280,7 +406,8 @@ mod tests {
         db::record_log_event(&conn, &LogEvent { line_hash: 1, ..stray.clone() }, &other).unwrap();
         drop(conn);
 
-        let g = game_log(&crate::query::open_read(&path).unwrap().unwrap(), &range(Some("Pilot"))).unwrap();
+        let read = crate::query::open_read(&path).unwrap().unwrap();
+        let g = game_log(&read, &range(Some("Pilot"))).unwrap();
         assert_eq!((g.kills.total, g.kills.npc, g.kills.creature, g.kills.player), (3, 1, 1, 1), "NPC-on-NPC and the death are not my kills");
         assert_eq!(g.kills.weapons[0], Count { key: "rifle".into(), count: 2 });
         assert_eq!(g.deaths.total, 1);
@@ -289,12 +416,14 @@ mod tests {
         assert_eq!(g.vehicles.causes, [Count { key: "Combat".into(), count: 1 }]);
         assert_eq!((g.missions.accepted, g.missions.reputation), (1, 300));
         assert_eq!(g.missions.ended, [Count { key: "completed".into(), count: 1 }]);
-        assert_eq!(g.missions.contracts[0].title, "Ship In Distress");
+        assert_eq!(accepted_contracts(&read, &range(Some("Pilot")), 10).unwrap().rows[0].title, "Ship In Distress");
         assert_eq!(g.zones, [Count { key: "Armistice Zone".into(), count: 1 }]);
         assert_eq!(g.insurance_claims, 1);
-        assert_eq!(g.sessions.len(), 1);
-        assert_eq!((g.sessions[0].build.as_deref(), g.sessions[0].environment.as_deref()), (Some("5.0.205.33738"), Some("PUB")));
-        assert!(g.recent.len() >= 6 && g.recent[0].at_ms >= g.recent[1].at_ms, "newest first");
+        assert_eq!(g.session_count, 1);
+        let sessions = session_list(&read, &range(Some("Pilot")), 10).unwrap();
+        assert_eq!((sessions.rows[0].build.as_deref(), sessions.rows[0].environment.as_deref()), (Some("5.0.205.33738"), Some("PUB")));
+        let recent = recent_events(&read, &range(Some("Pilot")), 100).unwrap().rows;
+        assert!(recent.len() >= 6 && recent[0].at_ms >= recent[1].at_ms, "newest first");
 
         let nobody = game_log(&crate::query::open_read(&path).unwrap().unwrap(), &range(Some("Nobody"))).unwrap();
         assert_eq!(nobody, GameLog::default());

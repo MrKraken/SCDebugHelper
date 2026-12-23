@@ -25,6 +25,8 @@ const FALLBACK: Settings = {
     micro_pinned: true,
     micro_open: false,
     open_main_on_launch: false,
+    close_behaviour: "tray",
+    check_updates: false,
     ui_scale: 100,
     ui_font_family: "'Segoe UI', system-ui, sans-serif",
     tail_visible: true,

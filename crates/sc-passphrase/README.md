@@ -1,6 +1,6 @@
 # sc-passphrase
 
-Finds the game's telemetry passphrase so users don't have to copy it by hand. The desktop app and StarSocket both use it.
+Finds the game's telemetry passphrase so users don't have to copy it by hand. SC Debug Helper uses it to authenticate to the local telemetry service.
 
 The game saves the passphrase from **Options > Comms, FOIP, VR & Head Tracking** in the player profile:
 

@@ -4,7 +4,7 @@ import { EyeOffIcon, MicroIcon } from "./components/Icons";
 import PinMenu from "./components/PinMenu";
 import { StatusChip } from "./components/Perf";
 import { STREAMER_BLUR, useStreamerStore } from "./stores/streamerStore";
-import { onNavTab } from "./lib/tauri";
+import { api, onNavTab, onUpdateAvailable, type UpdateInfo } from "./lib/tauri";
 import DebugView from "./views/DebugView";
 import SettingsView from "./views/SettingsView";
 import StatsView from "./views/StatsView";
@@ -40,6 +40,8 @@ export default function App() {
     const streamer = useStreamerStore((s) => s.enabled);
     const toggleStreamer = useStreamerStore((s) => s.toggle);
     const shard = snapshot?.debug?.shard_name || null;
+    const [available, setAvailable] = useState<UpdateInfo | null>(null);
+    const [dismissed, setDismissed] = useState<string | null>(null);
 
     const scale = settings.ui_scale;
     useEffect(() => {
@@ -55,7 +57,12 @@ export default function App() {
         void useTelemetryStore.getState().start();
         void useStatsStore.getState().refreshStatus();
         const un = onNavTab((t) => TABS.some((x) => x.id === t) && setTab(t as Tab));
-        return () => void un.then((f) => f());
+        void api.getUpdateInfo().then(setAvailable).catch(() => {});
+        const unUpdate = onUpdateAvailable(setAvailable);
+        return () => {
+            void un.then((f) => f());
+            void unUpdate.then((f) => f());
+        };
     }, []);
 
     return (
@@ -109,6 +116,17 @@ export default function App() {
                     <PinMenu />
                 </div>
             </header>
+            {available && dismissed !== available.version && (
+                <div className="flex shrink-0 items-center gap-2 border-b border-gold/30 bg-gold/10 px-3 py-1 text-xs text-gold">
+                    <span>Version {available.version} is available.</span>
+                    <button onClick={() => void api.openReleasePage()} className="rounded border border-gold/40 px-2 py-0.5 hover:bg-gold/20">
+                        View release
+                    </button>
+                    <button onClick={() => setDismissed(available.version)} className="ml-auto text-gold/70 hover:text-gold" title="Dismiss until next launch">
+                        ✕
+                    </button>
+                </div>
+            )}
             <main className="min-h-0 flex-1">
                 {tab === "debug" && <DebugView />}
                 {tab === "stats" && <StatsView />}

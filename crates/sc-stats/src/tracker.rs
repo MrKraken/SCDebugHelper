@@ -95,21 +95,24 @@ pub struct SampleRow {
     pub vram_budget_mb: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ContractRow {
-    pub id: String,
+/// One stint of the telemetry tracking a contract: from when it became the tracked contract until it stopped being
+/// tracked, the stream ended or the shard changed. The game reuses contract ids, so a contract id says nothing about
+/// which mission this was; [`crate::missions::link_tracks`] matches stints to Game.log missions.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TrackRow {
+    pub contract_id: String,
     pub title: String,
     pub giver_name: String,
     pub objectives_completed: u32,
     pub objectives_total: u32,
     pub ends_at_ms: i64,
-    /// `completed`, `expired` or `dropped` once the contract left the tracker while the stream was live;
-    /// `None` while tracked or when the recording ended first.
-    pub outcome: Option<&'static str>,
     pub player: Option<String>,
     pub channel: Option<String>,
     pub branch: Option<String>,
     pub p4_change: Option<String>,
+    pub shard_id: Option<String>,
+    pub start_ms: i64,
+    pub end_ms: i64,
 }
 
 /// Where the player is and what they are in, for tagging Game.log events with the telemetry's view of the moment.
@@ -157,8 +160,8 @@ pub trait Sink {
     fn record_event(&mut self, event: &EventRow);
     /// Inserts the sample (`id` is `None`) or updates it; returns its row id when stored.
     fn write_sample(&mut self, id: Option<i64>, sample: &SampleRow, open: bool) -> Option<i64>;
-    /// Inserts the contract or advances its last-seen time.
-    fn touch_contract(&mut self, contract: &ContractRow, seen_ms: i64);
+    /// Inserts a contract tracking stint (`id` is `None`) or updates it; returns its row id when stored.
+    fn write_track(&mut self, id: Option<i64>, track: &TrackRow, open: bool) -> Option<i64>;
 }
 
 /// The running game process as seen by the process watcher.
@@ -230,6 +233,14 @@ struct CombatBase {
     faces: Vec<f32>,
 }
 
+/// The contract being tracked right now and the stint it belongs to.
+struct Tracked {
+    obs: ContractObs,
+    start_ms: i64,
+    shard: Option<String>,
+    id: Option<i64>,
+}
+
 struct CurrentSample {
     row: SampleRow,
     id: Option<i64>,
@@ -286,7 +297,7 @@ pub struct Tracker<S: Sink> {
     game_state: Option<String>,
     shard: Option<(String, String)>,
     actor_seen: bool,
-    contract: Option<ContractObs>,
+    contract: Option<Tracked>,
     location_label: Option<String>,
     vehicle_name: Option<String>,
     last_frame_ms: Option<i64>,
@@ -322,19 +333,6 @@ fn alert_severity(state: &str) -> Option<&'static str> {
         Some("major")
     } else {
         None
-    }
-}
-
-/// Why a tracked contract stopped being tracked while the stream was live. The telemetry has no completion
-/// event: `completed` means every objective was counted done at the last sighting, and `dropped` covers both
-/// abandoning the contract and tracking a different one.
-fn contract_outcome(c: &ContractObs, at: i64) -> &'static str {
-    if c.objectives_total > 0 && c.objectives_completed >= c.objectives_total {
-        "completed"
-    } else if c.ends_at_ms > 0 && at >= c.ends_at_ms {
-        "expired"
-    } else {
-        "dropped"
     }
 }
 
@@ -443,10 +441,25 @@ impl<S: Sink> Tracker<S> {
             };
             if let Some(shard) = &game.shard {
                 let next = (!shard.id.is_empty()).then(|| (shard.id.clone(), shard.name.clone()));
-                if next.as_ref().map(|s| &s.0) != self.shard.as_ref().map(|s| &s.0) {
+                let moved = next.as_ref().map(|s| &s.0) != self.shard.as_ref().map(|s| &s.0);
+                if moved {
                     self.last_hitches = None;
                 }
+                let next_id = next.as_ref().map(|s| s.0.clone());
                 self.shard = next;
+                // A stint is on one shard: moving shard can end the mission, so the tracking after it is another stint.
+                // A stint that started before the shard was known just learns it.
+                if moved {
+                    match self.contract.as_mut() {
+                        Some(t) if t.shard.is_none() => t.shard = next_id,
+                        Some(t) => {
+                            let obs = t.obs.clone();
+                            self.end_track(at);
+                            self.start_track(obs, at);
+                        }
+                        None => {}
+                    }
+                }
                 match &self.shard {
                     Some((id, name)) => {
                         let label = if name.is_empty() { id.clone() } else { name.clone() };
@@ -534,17 +547,18 @@ impl<S: Sink> Tracker<S> {
             self.want.insert(k, state_value(k, state));
         }
 
+        // Untracking, tracking another contract and tracking this one again are separate stints. How the contract
+        // ended is Game.log's to say: the telemetry has no completion event.
         let contract = actor.contract.clone().filter(|c| !c.id.is_empty());
-        if self.contract.as_ref().map(|c| &c.id) != contract.as_ref().map(|c| &c.id) {
-            if let Some(previous) = self.contract.take() {
-                let outcome = contract_outcome(&previous, at);
-                self.touch_contract(&previous, at, Some(outcome));
-            }
-            if let Some(next) = &contract {
-                self.touch_contract(next, at, None);
+        match (&mut self.contract, contract) {
+            (Some(current), Some(next)) if current.obs.id == next.id => current.obs = next,
+            (_, next) => {
+                self.end_track(at);
+                if let Some(next) = next {
+                    self.start_track(next, at);
+                }
             }
         }
-        self.contract = contract;
         self.set_survival(actor.survival.as_ref());
     }
 
@@ -686,23 +700,40 @@ impl<S: Sink> Tracker<S> {
         };
     }
 
-    fn touch_contract(&mut self, c: &ContractObs, seen_ms: i64, outcome: Option<&'static str>) {
-        self.sink.touch_contract(
-            &ContractRow {
-                id: c.id.clone(),
-                title: c.title.clone(),
-                giver_name: c.giver_name.clone(),
-                objectives_completed: c.objectives_completed,
-                objectives_total: c.objectives_total,
-                ends_at_ms: c.ends_at_ms,
-                outcome,
-                player: self.player.clone(),
-                channel: self.channel.clone(),
-                branch: self.branch.clone(),
-                p4_change: self.p4_change.clone(),
-            },
-            seen_ms,
-        );
+    fn start_track(&mut self, obs: ContractObs, at: i64) {
+        let shard = self.shard.as_ref().map(|s| s.0.clone());
+        self.contract = Some(Tracked { obs, start_ms: at, shard, id: None });
+        self.write_track(at, true);
+    }
+
+    /// Writes the current stint as lasting until `at`.
+    fn write_track(&mut self, at: i64, open: bool) {
+        let Some(t) = &self.contract else { return };
+        let row = TrackRow {
+            contract_id: t.obs.id.clone(),
+            title: t.obs.title.clone(),
+            giver_name: t.obs.giver_name.clone(),
+            objectives_completed: t.obs.objectives_completed,
+            objectives_total: t.obs.objectives_total,
+            ends_at_ms: t.obs.ends_at_ms,
+            player: self.player.clone(),
+            channel: self.channel.clone(),
+            branch: self.branch.clone(),
+            p4_change: self.p4_change.clone(),
+            shard_id: t.shard.clone(),
+            start_ms: t.start_ms,
+            end_ms: at.max(t.start_ms),
+        };
+        let id = self.sink.write_track(t.id, &row, open);
+        if let Some(t) = &mut self.contract {
+            t.id = id;
+        }
+    }
+
+    /// Closes the current stint at `at`.
+    fn end_track(&mut self, at: i64) {
+        self.write_track(at, false);
+        self.contract = None;
     }
 
     /// Reconciles every stream-derived interval with the wanted values.
@@ -1217,9 +1248,7 @@ impl<S: Sink> Tracker<S> {
 
     /// Closes stream-derived intervals at `end_ms` and forgets the stream's context.
     fn expire_stream(&mut self, end_ms: i64) {
-        if let Some(previous) = self.contract.take() {
-            self.touch_contract(&previous, end_ms, None);
-        }
+        self.end_track(end_ms);
         self.close_stream(end_ms);
         self.clear_stream_context();
     }
@@ -1277,9 +1306,7 @@ impl<S: Sink> Tracker<S> {
                 self.sink.update_interval(id, at.max(open.start_ms), true);
             }
         }
-        if let Some(contract) = self.contract.clone() {
-            self.touch_contract(&contract, at, None);
-        }
+        self.write_track(at, true);
         if let Some(s) = self.sample.as_mut().filter(|s| s.dirty) {
             s.id = self.sink.write_sample(s.id, &s.row, true);
             s.dirty = false;
@@ -1295,9 +1322,7 @@ impl<S: Sink> Tracker<S> {
     pub fn finish(&mut self, at: i64) {
         let end = self.last_frame_ms.map_or(at, |last| last.min(at));
         self.flush_extras(end);
-        if let Some(previous) = self.contract.take() {
-            self.touch_contract(&previous, end, None);
-        }
+        self.end_track(end);
         let kinds: Vec<&'static str> = self.open.keys().copied().collect();
         for k in kinds {
             self.close(k, if k == kind::RUNNING { at } else { end });
@@ -1314,7 +1339,7 @@ pub(crate) mod tests {
     pub struct MemorySink {
         pub rows: Vec<(IntervalRow, i64, bool)>,
         pub events: Vec<EventRow>,
-        pub contracts: Vec<(ContractRow, i64, i64)>,
+        pub tracks: Vec<(TrackRow, bool)>,
         pub samples: Vec<(SampleRow, bool)>,
         pub metrics: Vec<(MetricRow, bool)>,
     }
@@ -1356,13 +1381,16 @@ pub(crate) mod tests {
         fn record_event(&mut self, event: &EventRow) {
             self.events.push(event.clone());
         }
-        fn touch_contract(&mut self, c: &ContractRow, seen_ms: i64) {
-            match self.contracts.iter_mut().find(|(x, _, _)| x.id == c.id) {
-                Some(entry) => {
-                    entry.0 = c.clone();
-                    entry.2 = entry.2.max(seen_ms);
+        fn write_track(&mut self, id: Option<i64>, track: &TrackRow, open: bool) -> Option<i64> {
+            match id {
+                Some(i) => {
+                    self.tracks[i as usize] = (track.clone(), open);
+                    Some(i)
                 }
-                None => self.contracts.push((c.clone(), seen_ms, seen_ms)),
+                None => {
+                    self.tracks.push((track.clone(), open));
+                    Some(self.tracks.len() as i64 - 1)
+                }
             }
         }
     }
@@ -1616,63 +1644,57 @@ pub(crate) mod tests {
         assert!(rows(&t, kind::THIRSTY).is_empty() && rows(&t, kind::LOW_OXYGEN).is_empty());
     }
 
-    #[test]
-    fn contract_outcomes_are_completed_expired_or_dropped() {
-        let mut t = Tracker::new(MemorySink::default());
-        let with = |id: &str, done: u32, total: u32, ends: i64| {
-            let mut a = actor("K", "flight", &[]);
-            a.contract = (!id.is_empty()).then(|| ContractObs {
-                id: id.into(),
-                title: id.into(),
-                giver_name: "G".into(),
-                objectives_completed: done,
-                objectives_total: total,
-                ends_at_ms: ends,
-            });
-            frame(a)
-        };
-        t.apply(1_000, &with("done", 1, 2, 0));
-        t.apply(2_000, &with("done", 2, 2, 0));
-        t.apply(3_000, &with("", 0, 0, 0));
-        t.apply(4_000, &with("late", 0, 1, 5_000));
-        t.apply(6_000, &with("", 0, 0, 0));
-        t.apply(7_000, &with("quit", 0, 1, 0));
-        t.apply(8_000, &with("other", 0, 1, 0));
-        t.apply(9_000, &with("", 0, 0, 0));
-        let outcome = |id: &str| t.sink().contracts.iter().find(|c| c.0.id == id).and_then(|c| c.0.outcome);
-        assert_eq!(outcome("done"), Some("completed"));
-        assert_eq!(outcome("late"), Some("expired"));
-        assert_eq!(outcome("quit"), Some("dropped"));
-        assert_eq!(outcome("other"), Some("dropped"));
-
-        // A recording that ends mid-contract leaves the outcome open.
-        let mut t = Tracker::new(MemorySink::default());
-        t.apply(1_000, &with("open", 0, 2, 0));
-        t.finish(2_000);
-        assert_eq!(t.sink().contracts[0].0.outcome, None);
+    fn with_contract(id: &str, done: u32, total: u32) -> Frame {
+        let mut a = actor("K", "flight", &[]);
+        a.contract = (!id.is_empty()).then(|| ContractObs {
+            id: id.into(),
+            title: format!("T{id}"),
+            giver_name: "G".into(),
+            objectives_completed: done,
+            objectives_total: total,
+            ends_at_ms: 0,
+        });
+        frame(a)
     }
 
     #[test]
-    fn contracts_record_history_with_first_and_last_seen() {
+    fn each_tracking_stint_is_its_own_row() {
         let mut t = Tracker::new(MemorySink::default());
-        let with = |id: &str| {
-            let mut a = actor("K", "flight", &[]);
-            a.contract = (!id.is_empty()).then(|| ContractObs { id: id.into(), title: format!("T{id}"), giver_name: "G".into(), ..Default::default() });
-            frame(a)
-        };
-        t.apply(1_000, &with("c1"));
+        t.apply(1_000, &with_contract("c1", 0, 2));
         t.heartbeat(5_000);
-        t.apply(8_000, &with("c2"));
-        t.apply(9_000, &with(""));
-        t.apply(10_000, &with("c1"));
+        t.apply(6_000, &with_contract("c1", 1, 2));
+        t.apply(8_000, &with_contract("c2", 0, 1));
+        t.apply(9_000, &with_contract("", 0, 0));
+        t.apply(10_000, &with_contract("c1", 1, 2));
         t.heartbeat(12_000);
-        let c = &t.sink().contracts;
-        assert_eq!(c.len(), 2);
-        let c1 = c.iter().find(|x| x.0.id == "c1").unwrap();
-        assert_eq!((c1.1, c1.2), (1_000, 12_000));
-        let c2 = c.iter().find(|x| x.0.id == "c2").unwrap();
-        assert_eq!((c2.1, c2.2), (8_000, 9_000));
-        assert_eq!(c2.0.giver_name, "G");
+        let stints: Vec<(&str, i64, i64, bool)> =
+            t.sink().tracks.iter().map(|(r, open)| (r.contract_id.as_str(), r.start_ms, r.end_ms, *open)).collect();
+        assert_eq!(
+            stints,
+            [("c1", 1_000, 8_000, false), ("c2", 8_000, 9_000, false), ("c1", 10_000, 12_000, true)],
+            "re-tracking the same contract id is a new stint, not a longer one"
+        );
+        assert_eq!(t.sink().tracks[0].0.objectives_completed, 1, "progress is kept up to date");
+        assert_eq!(t.sink().tracks[1].0.giver_name, "G");
+        t.finish(13_000);
+        assert!(t.sink().tracks.iter().all(|(_, open)| !open), "finishing closes the stint");
+    }
+
+    #[test]
+    fn a_stint_ends_with_the_stream_or_a_shard_change() {
+        let mut t = Tracker::new(MemorySink::default());
+        let on = |shard: &str, id: &str| {
+            let mut f = with_contract(id, 0, 1);
+            f.game = Some(GameObs { state: Some("in_game".into()), shard: Some(ShardObs { id: shard.into(), name: shard.into() }), ..Default::default() });
+            f
+        };
+        t.apply(1_000, &on("s1", "c1"));
+        t.apply(2_000, &on("s2", "c1"));
+        t.stream_lost(3_000);
+        t.tick(3_000 + CARRY_MS + 1);
+        let stints: Vec<(i64, i64, Option<&str>, bool)> =
+            t.sink().tracks.iter().map(|(r, open)| (r.start_ms, r.end_ms, r.shard_id.as_deref(), *open)).collect();
+        assert_eq!(stints, [(1_000, 2_000, Some("s1"), false), (2_000, 2_000, Some("s2"), false)]);
     }
 
     #[test]

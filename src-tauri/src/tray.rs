@@ -18,7 +18,10 @@ pub struct Tray {
     pin_micro: CheckMenuItem<tauri::Wry>,
     record: CheckMenuItem<tauri::Wry>,
     boot: CheckMenuItem<tauri::Wry>,
+    update: MenuItem<tauri::Wry>,
 }
+
+const CHECK_LABEL: &str = "Check for updates";
 
 /// A 32×32 filled circle.
 fn dot(rgb: [u8; 3]) -> Image<'static> {
@@ -51,6 +54,7 @@ pub fn build(app: &AppHandle, s: &Settings) -> tauri::Result<()> {
     let pin_micro = CheckMenuItem::with_id(app, "pin_micro", "Pin micro window on top", true, s.micro_pinned, None::<&str>)?;
     let record = CheckMenuItem::with_id(app, "record", "Record statistics", true, s.stats_enabled, None::<&str>)?;
     let boot = CheckMenuItem::with_id(app, "boot", "Start with Windows", true, s.run_at_boot, None::<&str>)?;
+    let update = MenuItem::with_id(app, "update", CHECK_LABEL, true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
@@ -63,6 +67,7 @@ pub fn build(app: &AppHandle, s: &Settings) -> tauri::Result<()> {
             &record,
             &PredefinedMenuItem::separator(app)?,
             &boot,
+            &update,
             &PredefinedMenuItem::separator(app)?,
             &quit,
         ],
@@ -80,6 +85,19 @@ pub fn build(app: &AppHandle, s: &Settings) -> tauri::Result<()> {
             "pin_micro" => update_settings(app, |s| s.micro_pinned = !s.micro_pinned),
             "record" => update_settings(app, |s| s.stats_enabled = !s.stats_enabled),
             "boot" => update_settings(app, |s| s.run_at_boot = !s.run_at_boot),
+            "update" => {
+                let app = app.clone();
+                if app.state::<crate::updater::UpdateState>().get().is_some() {
+                    let _ = crate::updater::open_release_page(&app);
+                } else {
+                    // A manual check; the result arrives through the tray label and the update event.
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(e) = crate::updater::check(&app).await {
+                            log::warn!("update check failed: {e}");
+                        }
+                    });
+                }
+            }
             "quit" => app.exit(0),
             _ => {}
         })
@@ -89,8 +107,18 @@ pub fn build(app: &AppHandle, s: &Settings) -> tauri::Result<()> {
             }
         })
         .build(app)?;
-    app.manage(Tray { icon, micro, pin, pin_micro, record, boot });
+    app.manage(Tray { icon, micro, pin, pin_micro, record, boot, update });
     Ok(())
+}
+
+/// Shows the available version in the menu, or the plain label again when there is none.
+pub fn sync_update(app: &AppHandle, info: Option<&crate::updater::UpdateInfo>) {
+    let Some(tray) = app.try_state::<Tray>() else { return };
+    let label = match info {
+        Some(i) => format!("Update available: v{} (open page)", i.version),
+        None => CHECK_LABEL.to_string(),
+    };
+    let _ = tray.update.set_text(label);
 }
 
 /// Updates the dot and tooltip for a new connection state.

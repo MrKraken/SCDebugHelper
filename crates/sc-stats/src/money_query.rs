@@ -1,12 +1,10 @@
 //! The money breakdown of the stats summary: what the aUEC changes were (payouts, purchases, RRR fees, ...) as
 //! labelled by [`crate::money`] (schema v6).
 
-use crate::query::{Query, class_label, err, event_filter};
+use crate::query::{Page, Query, clamp_rows, class_label, err};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use std::collections::HashMap;
-
-const TRANSACTIONS: i64 = 40;
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct CategoryTotal {
@@ -64,15 +62,13 @@ pub struct Breakdown {
     pub categories: Vec<CategoryTotal>,
     pub rrr: Rrr,
     pub payouts: Payouts,
-    /// Newest first.
-    pub transactions: Vec<Transaction>,
 }
 
 const RRR_CATEGORIES: &str = "category IN ('rrr_fee_likely', 'refuel')";
 
 pub(crate) fn breakdown(conn: &Connection, q: &Query) -> Result<Breakdown, String> {
     let args = params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()];
-    let filter = event_filter(q);
+    let filter = format!("{} AND NOT ({})", q.money_filter(), q.wipe_jump_sql());
 
     let mut stmt = conn
         .prepare(&format!(
@@ -130,14 +126,25 @@ pub(crate) fn breakdown(conn: &Connection, q: &Query) -> Result<Breakdown, Strin
         )
         .map_err(err)?;
 
+    Ok(Breakdown { categories, rrr, payouts })
+}
+
+/// The newest `limit` aUEC changes under the same filters as [`breakdown`], and how many there are in all.
+pub(crate) fn transactions(conn: &Connection, q: &Query, limit: i64) -> Result<Page<Transaction>, String> {
+    let args = params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()];
+    let filter = format!("{} AND NOT ({})", q.money_filter(), q.wipe_jump_sql());
+    let total = conn
+        .query_row(&format!("SELECT COUNT(*) FROM events WHERE kind = 'uec' AND {filter}"), args, |r| r.get(0))
+        .map_err(err)?;
+    let limit = clamp_rows(limit);
     let mut stmt = conn
         .prepare(&format!(
             "SELECT at_ms, COALESCE(value, 0), COALESCE(detail, ''), COALESCE(category, 'unclassified'),
                     COALESCE(source, 'none'), label, location, vehicle
-             FROM events WHERE kind = 'uec' AND {filter} ORDER BY at_ms DESC, id DESC LIMIT {TRANSACTIONS}"
+             FROM events WHERE kind = 'uec' AND {filter} ORDER BY at_ms DESC, id DESC LIMIT {limit}"
         ))
         .map_err(err)?;
-    let transactions = stmt
+    let rows = stmt
         .query_map(args, |r| {
             Ok(Transaction {
                 at_ms: r.get(0)?,
@@ -153,8 +160,7 @@ pub(crate) fn breakdown(conn: &Connection, q: &Query) -> Result<Breakdown, Strin
         .map_err(err)?
         .collect::<Result<_, _>>()
         .map_err(err)?;
-
-    Ok(Breakdown { categories, rrr, payouts, transactions })
+    Ok(Page { rows, total })
 }
 
 #[cfg(test)]
@@ -192,9 +198,11 @@ mod tests {
         assert_eq!((b.rrr.count, b.rrr.spent), (3, 22_876));
         assert_eq!(b.rrr.vehicles.len(), 2, "the M80s are one class");
         assert_eq!((b.rrr.vehicles[0].spent, b.rrr.vehicles[0].count), (21_976, 2));
-        assert_eq!(b.transactions.len(), 7);
-        assert_eq!(b.transactions[0].at_ms, 7_000, "newest first");
-        assert_eq!(b.transactions[0].source, "none");
+        let page = transactions(&conn, &query, 3).unwrap();
+        assert_eq!((page.rows.len(), page.total), (3, 7), "trimmed to the limit, total is everything");
+        assert_eq!(page.rows[0].at_ms, 7_000, "newest first");
+        assert_eq!(page.rows[0].source, "none");
+        assert_eq!(transactions(&conn, &query, 100).unwrap().rows.len(), 7);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

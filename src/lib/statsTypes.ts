@@ -11,6 +11,19 @@ export interface StatsQuery {
     /** Rows recorded on this build branch. */
     branch?: string | null;
     player?: string | null;
+    /** Keep rows from before a recorded wipe. By default each wiped category starts at the latest wipe in range. */
+    include_pre_wipe?: boolean;
+}
+
+/** An account wipe the player recorded: per player and backend, with what it reset. */
+export interface StatsWipe {
+    id: number;
+    player: string;
+    backend: "LIVE" | "PTU";
+    at_ms: number;
+    auec: boolean;
+    rep: boolean;
+    blueprints: boolean;
 }
 
 export interface StatsEntry { key: string; label: string; ms: number }
@@ -28,33 +41,77 @@ export interface StatsEvent {
     shard_name: string | null;
 }
 
+/** How a mission ended. `lost`: the game dropped it when the player left (see `cause`). `dropped` only appears in
+ *  databases not yet upgraded, where tracked contracts stood in for missions. */
+export type StatsMissionOutcome = "completed" | "failed" | "expired" | "abandoned" | "withdrawn" | "lost" | "dropped";
+
+/** Why a mission was lost, or (`kicked_inactive`) why it was abandoned. */
+export type StatsMissionCause = "logout" | "shard_change" | "not_carried_over" | "no_rejoin" | "kicked_inactive";
+
+/** One mission from Game.log, with what the telemetry added when it tracked it. */
 export interface StatsContract {
+    /** null for a tracked contract from a database not yet upgraded. */
+    mission_id: string | null;
+    title: string;
+    /** Only known when the telemetry tracked the mission. */
+    giver_name: string | null;
+    player: string | null;
+    channel: string | null;
+    /** First acceptance; re-announcements after a reconnect don't move it. */
+    accepted_ms: number;
+    ended_ms: number | null;
+    /** null while open. */
+    outcome: StatsMissionOutcome | null;
+    cause: StatsMissionCause | null;
+    /** `log`: Game.log said so; `inferred`: worked out from the player leaving; `telemetry`: an older database. */
+    source: "log" | "inferred" | "telemetry" | null;
+    /** Open, but the player left: lost unless they are back in time and the game brings it back. */
+    at_risk_until_ms: number | null;
+    objectives_completed: number | null;
+    objectives_total: number | null;
+    /** Time the telemetry tracked it; null when never tracked. */
+    tracked_ms: number | null;
+    /** Some tracking came from an older recording that merged several missions and is left out of `tracked_ms`. */
+    tracked_merged: boolean;
+    /** aUEC paid when the mission completed; null when not known. */
+    payout: number | null;
+    reputation: number | null;
+}
+
+/** A telemetry tracking stint no single mission was matched to. */
+export interface StatsTrack {
     contract_id: string;
     title: string;
     giver_name: string;
     player: string | null;
     channel: string | null;
-    first_seen_ms: number;
-    last_seen_ms: number;
-    /** Objectives at the last sighting; null for contracts recorded before schema v4. */
+    start_ms: number;
+    end_ms: number;
     objectives_completed: number | null;
     objectives_total: number | null;
-    /** null while still tracked, or when the recording ended first. */
-    outcome: "completed" | "expired" | "dropped" | "abandoned" | "failed" | null;
-    /** aUEC paid when the mission completed (schema v6); null when not known. */
-    payout: number | null;
+    /** `ambiguous`: several missions fit; `none`: none did; `legacy`: recorded before missions existed. */
+    link: "ambiguous" | "none" | "legacy" | null;
+    /** `merged`: an older recording merged several sightings into this row. */
+    legacy: "legacy" | "merged" | null;
 }
 
-/** Outcomes of the contracts tracked in the range; `dropped` includes switching to another contract. */
+/** Mission outcomes in the range. `lost` is inferred from the player leaving; the others come from Game.log. */
 export interface StatsContractStats {
     completed: number;
     expired: number;
     dropped: number;
     abandoned: number;
     failed: number;
+    withdrawn: number;
+    lost: number;
+    lost_causes: { key: string; count: number }[];
     open: number;
+    /** Average time from acceptance to completion. */
     completed_avg_ms: number;
+    /** Time the telemetry spent tracking contracts. */
     tracked_ms: number;
+    /** Tracking stints in range that no single mission was matched to. */
+    unmatched_tracks: number;
 }
 
 /** Contract outcomes for one mission giver (blank name = the game gave none). */
@@ -66,6 +123,8 @@ export interface StatsContractGiver {
     dropped: number;
     abandoned: number;
     failed: number;
+    withdrawn: number;
+    lost: number;
     open: number;
     completed_avg_ms: number;
     /** aUEC paid for completed contracts (schema v6); null when not known. */
@@ -115,8 +174,29 @@ export interface StatsMoneyBreakdown {
     /** Seated losses nothing else explains: very likely repair, rearm and refuel fees (inferred). */
     rrr: { count: number; spent: number; vehicles: { class: string; label: string; count: number; spent: number }[] };
     payouts: { count: number; total: number; average: number; biggest: number };
-    /** Newest first. */
-    transactions: StatsMoneyTransaction[];
+}
+
+/** One table's rows, trimmed to the requested count, and how many there were before trimming. */
+export interface StatsPage<T> {
+    rows: T[];
+    total: number;
+}
+
+/** What the ship table can be ordered by. */
+export type StatsShipSort = "label" | "seated" | "distance" | "top_speed" | "avg_speed" | "max_g" | "max_altitude" | "fuel";
+
+export interface StatsShipVehicle {
+    class: string;
+    label: string;
+    top_speed: number;
+    avg_speed: number;
+    max_g: number;
+    distance_m: number;
+    max_altitude: number;
+    hydrogen_used: number;
+    quantum_fuel_used: number;
+    /** Time seated in the vehicle, flying or landed. */
+    seated_ms: number;
 }
 
 /** aUEC balance changes, each labelled with its likely cause where known. */
@@ -133,6 +213,12 @@ export interface StatsEconomy {
     breakdown: StatsMoneyBreakdown;
 }
 
+/** aUEC for one backend: LIVE and PTU are separate accounts, so they are never added together. */
+export interface StatsBackendEconomy extends StatsEconomy {
+    /** `LIVE`, `PTU`, or blank for rows recorded without a channel. */
+    backend: string;
+}
+
 export interface StatsShip {
     landed_ms: number;
     flying_ms: number;
@@ -146,17 +232,8 @@ export interface StatsShip {
     /** Fuel burned in the game's units; refuelling is not subtracted. */
     hydrogen_used: number;
     quantum_fuel_used: number;
-    vehicles: {
-        class: string;
-        label: string;
-        top_speed: number;
-        avg_speed: number;
-        max_g: number;
-        distance_m: number;
-        max_altitude: number;
-        hydrogen_used: number;
-        quantum_fuel_used: number;
-    }[];
+    /** Every class, most distance first. The table itself is fetched with `getStatsShipVehicles`. */
+    vehicles: StatsShipVehicle[];
 }
 
 /** Survival conditions: time spent with each (hungry, thirsty, intoxicated, low_oxygen, no_atmosphere). */
@@ -239,6 +316,8 @@ export interface StatsCockpit {
     metrics: { metric: string; n: number; avg: number; min: number; max: number }[];
 }
 
+export interface StatsImportResult { files: number; events: number; missions: number; skipped: number }
+
 export interface StatsLogEvent {
     at_ms: number;
     kind: string;
@@ -247,6 +326,16 @@ export interface StatsLogEvent {
     item: string | null;
     zone: string | null;
     state: string | null;
+    channel: string | null;
+}
+
+export interface StatsBlueprint {
+    at_ms: number;
+    name: string;
+    channel: string | null;
+    player: string | null;
+    /** Received before a recorded blueprint wipe (only present when pre-wipe data was asked for). */
+    pre_wipe: boolean;
 }
 
 /** Events parsed from the game's Game.log (schema v5). */
@@ -258,14 +347,28 @@ export interface StatsGameLog {
         accepted: number;
         reputation: number;
         ended: StatsCount[];
-        contracts: { title: string; accepted: number; reputation: number }[];
     };
+    /** Awards in the range; the table is fetched with `getStatsTable`. */
+    blueprints: { total: number };
     zones: StatsCount[];
     insurance_claims: number;
     disconnects: number;
-    sessions: { at_ms: number; build: string | null; environment: string | null }[];
-    recent: StatsLogEvent[];
+    session_count: number;
 }
+
+export interface StatsLogSession { at_ms: number; build: string | null; environment: string | null }
+
+export interface StatsAcceptedContract { title: string; accepted: number; reputation: number }
+
+/** The history tables that are fetched a page at a time with `getStatsTable`. */
+export type StatsTableRequest =
+    | { table: "deaths" }
+    | { table: "contracts"; giver?: string | null }
+    | { table: "unmatched_tracks" }
+    | { table: "blueprints" }
+    | { table: "game_events" }
+    | { table: "sessions" }
+    | { table: "accepted_contracts" };
 
 export interface StatsSummary {
     from_ms: number;
@@ -279,11 +382,15 @@ export interface StatsSummary {
     locations: StatsLocation[];
     vehicles: StatsVehicle[];
     shards: StatsEntry[];
-    deaths: { downed: number; dead: number; respawn: number; recent: StatsEvent[] };
-    contracts: StatsContract[];
+    deaths: { downed: number; dead: number; respawn: number };
     contract_stats: StatsContractStats;
     contract_givers: StatsContractGiver[];
+    /** The whole range together; with both LIVE and PTU in view use `economy_backends` instead. */
     economy: StatsEconomy;
+    /** aUEC per backend (LIVE, PTU), each with its own balance series and breakdown. */
+    economy_backends: StatsBackendEconomy[];
+    /** Every recorded wipe, newest first. */
+    wipes: StatsWipe[];
     ship: StatsShip;
     foot: { locomotion: StatsEntry[]; time_split: StatsEntry[]; game_modes: StatsEntry[]; menu_ms: number };
     crime: { levels: StatsEntry[]; wanted_ms: number; peak: number };

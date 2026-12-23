@@ -4,8 +4,10 @@
 //! API read the same database through [`query`].
 
 pub mod db;
+pub mod import;
 pub mod cockpit_query;
 pub mod log_query;
+pub mod missions;
 pub mod model;
 pub mod money;
 pub mod money_query;
@@ -13,6 +15,7 @@ pub mod process;
 pub mod query;
 pub mod recorder;
 pub mod tracker;
+pub mod wipes;
 
 pub use db::{default_db_path, resolve_db_path};
 pub use model::{
