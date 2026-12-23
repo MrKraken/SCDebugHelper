@@ -21,6 +21,7 @@ SC Debug Helper is a Windows application for Star Citizen that combines the game
 
 ### Requirements
 
+
 - Windows
 - Star Citizen installed
 - Star Citizen's local game telemetry service enabled
@@ -75,7 +76,8 @@ The Debug tab is the main live view. Use it to inspect:
 
 You can switch the history graph between 1, 3, and 5 minutes.
 
-[Screenshot placeholder: Debug tab with live performance graphs]
+<img width="656" height="571" alt="image" src="https://github.com/user-attachments/assets/9cc6e999-6206-4c24-8082-d4b826c9ba7a" />
+
 
 ### Micro window
 
@@ -86,7 +88,9 @@ The Micro window is a compact view for keeping selected information on screen wh
 - Use **Pin the micro window above other applications** to keep it on top.
 - Choose wide or tall layouts by resizing the window.
 
-[Screenshot placeholder: Micro window on top of the game]
+<img width="1430" height="246" alt="2026-12-21_StarCitizen_Z5LOvoTPNI" src="https://github.com/user-attachments/assets/bd5b974b-3155-44e9-a749-5f1afe60cc2a" />
+
+
 
 ### Stats tab
 
@@ -101,7 +105,9 @@ You can filter stats by date, channel, branch, player, and wipe status. The view
 
 **Contracts** lists every mission you accepted, read from `Game.log`, with its result. Contracts don't survive the end of a session. If you log out, change shard, or aren't back within 15 minutes of a crash or disconnect, open contracts show as **Lost**, with the reason. A contract you return to in time, and that the game brings back, stays open. Giver, objectives and tracked time are added when the telemetry tracked the contract. **Import old logs** also brings in missions from sessions that recording missed.
 
-[Screenshot placeholder: Stats tab showing a 7-day summary]
+<img width="1005" height="745" alt="image" src="https://github.com/user-attachments/assets/69dfbcf9-f029-4f36-975c-669332a8cfab" />
+<img width="1005" height="996" alt="image" src="https://github.com/user-attachments/assets/5e6ac6d3-bf9c-432f-9ec3-94c224a581ad" />
+
 
 ### Game.log viewer
 
@@ -109,13 +115,16 @@ The Debug tab can display the latest `Game.log` lines. From this area you can fi
 
 Game.log viewing can be turned on or off under **Settings > Console tail**. The Settings view also controls the number of visible lines and log font.
 
-[Screenshot placeholder: Debug tab with the Game.log tail]
+<img width="652" height="238" alt="image" src="https://github.com/user-attachments/assets/98dc0ed2-887c-49e5-83fd-a17f811a44b9" />
+
 
 ### Streamer mode
 
 Turn on **Streamer mode** from the header or Settings to blur potentially sensitive details in the app. It blurs information such as usernames, shard names, file paths, and `Game.log` output.
 
 Streamer mode is intended as a visible precaution; it does not remove data from the local database.
+<img width="665" height="996" alt="image" src="https://github.com/user-attachments/assets/1b925ffa-3af5-4ca8-bffd-5eccb9d4fafb" />
+
 
 ### System tray
 
@@ -123,7 +132,8 @@ Closing the main window can either hide it in the tray or quit the app, dependin
 
 Right-click or left-click the tray icon to open the app or access tray options for the micro window, pinning, recording, startup, updates, and quitting.
 
-[Screenshot placeholder: Windows system tray menu]
+<img width="362" height="284" alt="image" src="https://github.com/user-attachments/assets/07688836-4790-43c5-b842-2f207c7df1b0" />
+
 
 ## Settings guide
 
@@ -153,7 +163,7 @@ All settings are available from the **Settings** tab.
 - **Clear history** deletes the recorded data in the selected database after confirmation.
 - Apps that use the same database take turns recording, so one app should remain the recorder while another app runs in a passive state.
 
-[Screenshot placeholder: Recording section in Settings]
+<img width="649" height="350" alt="image" src="https://github.com/user-attachments/assets/3657e403-d947-4ff8-80fd-7f43b1915a82" />
 
 ### Updates
 
