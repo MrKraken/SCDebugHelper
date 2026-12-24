@@ -1,11 +1,12 @@
 //! SQLite storage: schema, the tracker sink, the single-writer lease, crash recovery and retention.
 
+use crate::model::FPS_BANDS;
 use crate::tracker::{EventRow, IntervalRow, LogContext, MetricRow, SampleRow, Sink, TrackRow};
 use rusqlite::{Connection, OptionalExtension, params};
 use sc_gamelog::LogEvent;
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 11;
 
 /// The schema version this build writes. Databases newer than this are refused for writing (see [`open`]).
 pub const SUPPORTED_SCHEMA: i32 = SCHEMA_VERSION;
@@ -342,10 +343,24 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              );",
         )?;
     }
+    if version < 11 {
+        // v11: in-game time per client frame-rate band. Earlier samples only have averages, so theirs stay 0.
+        for start in FPS_BANDS {
+            let column = fps_band_column(start);
+            if !has_column(conn, "samples", &column)? {
+                conn.execute(&format!("ALTER TABLE samples ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"), [])?;
+            }
+        }
+    }
     if version < SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     Ok(())
+}
+
+/// The `samples` column with the milliseconds spent in the [`FPS_BANDS`] band starting at `start`.
+pub(crate) fn fps_band_column(start: u32) -> String {
+    format!("cfps_ms_{start}")
 }
 
 /// Sample columns added in schema v4. Counters default to 0; the minimum frame rate may be absent.
@@ -505,7 +520,8 @@ impl Sink for SqliteSink {
         let real = |v: f64| V::Real(v);
         let int = |v: i64| V::Integer(v);
         // Everything that changes as the sample grows; the identity columns are only written on insert.
-        let metrics: Vec<(&str, V)> = vec![
+        let bands = FPS_BANDS.map(fps_band_column);
+        let mut metrics: Vec<(&str, V)> = vec![
             ("end_ms", int(s.end_ms)),
             ("distance_m", real(s.distance_m)),
             ("max_speed", real(s.max_speed)),
@@ -543,6 +559,7 @@ impl Sink for SqliteSink {
             ("vram_max_mb", real(s.vram_max_mb)),
             ("vram_budget_mb", real(s.vram_budget_mb)),
         ];
+        metrics.extend(bands.iter().map(String::as_str).zip(s.cfps_ms.map(int)));
         let text = |v: &Option<String>| v.clone().map_or(V::Null, V::Text);
         let result = match id {
             None => {

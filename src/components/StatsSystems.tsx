@@ -3,7 +3,7 @@ import { api, type StatsClientBuild, type StatsContract, type StatsContractGiver
 import { formatDuration, formatSignedCredits, formatDateTime } from "../lib/statsRange";
 import { Empty, KV } from "./StatsExtras";
 import { Bars, Section, entryBars } from "./StatsParts";
-import { LocalTable, PagedTable } from "./StatsTable";
+import { LocalTable, PagedTable, selectClass, usePersisted } from "./StatsTable";
 
 const CONDITION_LABELS: Record<string, string> = {
     hungry: "Hungry",
@@ -311,32 +311,59 @@ const ms = (v: number) => `${v.toFixed(1)} ms`;
 const buildLabel = (b: StatsClientBuild) =>
     [b.channel, b.branch, b.p4_change ? `CL ${b.p4_change}` : null].filter(Boolean).join(" · ") || "Unknown build";
 
+/** Each must be the start of a recorded band (`FPS_BANDS` in sc-stats). */
+const FPS_THRESHOLDS = [30, 60, 120] as const;
+type FpsThreshold = (typeof FPS_THRESHOLDS)[number];
+const isFpsThreshold = (v: unknown): v is FpsThreshold => FPS_THRESHOLDS.includes(v as FpsThreshold);
+
+/** In-game time on one side of a frame rate, as a share of the time measured. */
+function fpsTime(b: StatsClientBuild, inRange: (fromFps: number) => boolean) {
+    const total = b.fps_bands.reduce((sum, f) => sum + f.ms, 0);
+    if (total === 0) return "—";
+    const spent = b.fps_bands.reduce((sum, f) => (inRange(f.from_fps) ? sum + f.ms : sum), 0);
+    return `${((spent / total) * 100).toFixed(1)}% (${formatDuration(spent)})`;
+}
+
 export function ClientSection({ summary }: { summary: StatsSummary }) {
+    const [threshold, setThreshold] = usePersisted<FpsThreshold>("client-builds:fps", 60, isFpsThreshold);
     return (
         <Section title="Game client performance" hint="Per build and channel; compare builds to spot regressions">
             {summary.client.length === 0 ? (
                 <Empty />
             ) : (
-                <LocalTable<StatsClientBuild>
-                    id="client-builds"
-                    items={summary.client}
-                    rowKey={(b) => `${b.channel}-${b.branch}-${b.p4_change}`}
-                    columns={[
-                        { header: "Build", cell: buildLabel },
-                        { header: "FPS avg (low)", cell: (b) => `${b.fps_avg.toFixed(0)} (${b.fps_min === null ? "—" : b.fps_min.toFixed(0)})`, className: "tabular-nums" },
-                        { header: "Frame avg / worst", cell: (b) => `${ms(b.frame_ms_avg)} / ${ms(b.frame_ms_max)}`, className: "tabular-nums" },
-                        {
-                            header: "Main / render / GPU",
-                            cell: (b) => `${b.main_ms_avg.toFixed(1)} / ${b.render_ms_avg.toFixed(1)} / ${b.gpu_ms_avg.toFixed(1)} ms`,
-                            className: "tabular-nums",
-                        },
-                        {
-                            header: "VRAM peak",
-                            cell: (b) => `${b.vram_max_mb.toFixed(0)}${b.vram_budget_mb > 0 ? ` / ${b.vram_budget_mb.toFixed(0)}` : ""} MB`,
-                            className: "tabular-nums",
-                        },
-                    ]}
-                />
+                <div className="space-y-2">
+                    <label
+                        className="flex items-center gap-1.5 text-xs text-slate-500"
+                        title="In-game time only, from periodic readings, so very short hitches can be missed. Builds last played before this was recorded show a dash."
+                    >
+                        Time below / above
+                        <select value={threshold} onChange={(e) => setThreshold(Number(e.target.value) as FpsThreshold)} className={selectClass}>
+                            {FPS_THRESHOLDS.map((n) => <option key={n} value={n}>{n} FPS</option>)}
+                        </select>
+                    </label>
+                    <LocalTable<StatsClientBuild>
+                        id="client-builds"
+                        items={summary.client}
+                        rowKey={(b) => `${b.channel}-${b.branch}-${b.p4_change}`}
+                        columns={[
+                            { header: "Build", cell: buildLabel },
+                            { header: "FPS avg (low)", cell: (b) => `${b.fps_avg.toFixed(0)} (${b.fps_min === null ? "—" : b.fps_min.toFixed(0)})`, className: "tabular-nums" },
+                            { header: `Below ${threshold} FPS`, cell: (b) => fpsTime(b, (from) => from < threshold), className: "tabular-nums whitespace-nowrap" },
+                            { header: `${threshold} FPS and up`, cell: (b) => fpsTime(b, (from) => from >= threshold), className: "tabular-nums whitespace-nowrap" },
+                            { header: "Frame avg / worst", cell: (b) => `${ms(b.frame_ms_avg)} / ${ms(b.frame_ms_max)}`, className: "tabular-nums" },
+                            {
+                                header: "Main / render / GPU",
+                                cell: (b) => `${b.main_ms_avg.toFixed(1)} / ${b.render_ms_avg.toFixed(1)} / ${b.gpu_ms_avg.toFixed(1)} ms`,
+                                className: "tabular-nums",
+                            },
+                            {
+                                header: "VRAM peak",
+                                cell: (b) => `${b.vram_max_mb.toFixed(0)}${b.vram_budget_mb > 0 ? ` / ${b.vram_budget_mb.toFixed(0)}` : ""} MB`,
+                                className: "tabular-nums",
+                            },
+                        ]}
+                    />
+                </div>
             )}
         </Section>
     );

@@ -9,7 +9,7 @@ export const ROW_LIMITS = [10, 25, 50, 100] as const;
 export type RowLimit = (typeof ROW_LIMITS)[number];
 const DEFAULT_LIMIT: RowLimit = 10;
 
-const selectClass =
+export const selectClass =
     "rounded bg-surface-700 border border-surface-600 px-1.5 py-0.5 text-xs text-slate-100 focus:outline-none focus:border-gold";
 
 /** State kept in localStorage per table. Storage can be blocked or empty, so every access is guarded. */

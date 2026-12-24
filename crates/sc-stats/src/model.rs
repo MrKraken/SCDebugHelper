@@ -294,6 +294,16 @@ pub struct ShardObs {
     pub name: String,
 }
 
+/// Where each client frame-rate band starts. A band runs up to the next start and the last has no upper end. In-game
+/// time is stored per band, so a threshold can only be asked about when it is one of these. Each has a `cfps_ms_<start>`
+/// column in `samples`: adding or moving one needs a schema change.
+pub const FPS_BANDS: [u32; 15] = [0, 15, 20, 30, 40, 45, 50, 60, 75, 90, 100, 120, 144, 165, 240];
+
+/// Index into [`FPS_BANDS`] of the band `fps` falls in.
+pub fn fps_band(fps: f32) -> usize {
+    FPS_BANDS.iter().rposition(|start| f64::from(fps) >= f64::from(*start)).unwrap_or(0)
+}
+
 /// Server and network performance from the game's debug info.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PerfObs {

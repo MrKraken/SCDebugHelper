@@ -1,7 +1,7 @@
 //! Read-only range queries for the stats page. Durations are overlap with the requested range, in
 //! milliseconds; intervals still open count up to their last heartbeat.
 
-use crate::model::PATH_SEPARATOR;
+use crate::model::{FPS_BANDS, PATH_SEPARATOR};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -471,6 +471,13 @@ pub struct Systems {
     pub weapon_offs: i64,
 }
 
+/// In-game time with the client frame rate at `from_fps` or above, up to the next band.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+pub struct FpsBand {
+    pub from_fps: u32,
+    pub ms: i64,
+}
+
 /// Game-client performance on one build and channel, from the debug info.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ClientBuild {
@@ -488,6 +495,8 @@ pub struct ClientBuild {
     pub gpu_ms_avg: f64,
     pub vram_max_mb: f64,
     pub vram_budget_mb: f64,
+    /// Every band, lowest first. Empty when no time per band was recorded (before schema v11).
+    pub fps_bands: Vec<FpsBand>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -1444,10 +1453,12 @@ fn systems(conn: &Connection, q: &Query) -> Result<Systems, String> {
 }
 
 fn client(conn: &Connection, q: &Query) -> Result<Vec<ClientBuild>, String> {
+    let starts: &[u32] = if schema_version(conn) >= 11 { &FPS_BANDS } else { &[] };
+    let bands: String = starts.iter().map(|s| format!(", SUM({})", crate::db::fps_band_column(*s))).collect();
     let sql = format!(
         "SELECT channel, branch, p4_change, SUM(cperf_n), SUM(cfps_sum), MIN(cfps_min), SUM(frame_ms_sum),
                 MAX(frame_ms_max), SUM(main_ms_sum), SUM(render_ms_sum), SUM(gpu_ms_sum), MAX(vram_max_mb),
-                MAX(vram_budget_mb)
+                MAX(vram_budget_mb){bands}
          FROM samples WHERE cperf_n > 0 AND {} GROUP BY channel, branch, p4_change ORDER BY MAX(end_ms) DESC",
         sample_filter(q)
     );
@@ -1456,6 +1467,14 @@ fn client(conn: &Connection, q: &Query) -> Result<Vec<ClientBuild>, String> {
         .query_map(params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], |r| {
             let frames: i64 = r.get(3)?;
             let avg = |sum: f64| if frames > 0 { sum / frames as f64 } else { 0.0 };
+            let mut fps_bands = starts
+                .iter()
+                .enumerate()
+                .map(|(i, start)| Ok(FpsBand { from_fps: *start, ms: r.get(13 + i)? }))
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if fps_bands.iter().all(|b| b.ms == 0) {
+                fps_bands.clear();
+            }
             Ok(ClientBuild {
                 channel: r.get(0)?,
                 branch: r.get(1)?,
@@ -1470,6 +1489,7 @@ fn client(conn: &Connection, q: &Query) -> Result<Vec<ClientBuild>, String> {
                 gpu_ms_avg: avg(r.get(10)?),
                 vram_max_mb: r.get(11)?,
                 vram_budget_mb: r.get(12)?,
+                fps_bands,
             })
         })
         .map_err(err)?;
@@ -2144,6 +2164,9 @@ mod tests {
         assert_eq!((b.channel.as_deref(), b.branch.as_deref(), b.frames), (Some("LIVE"), Some("sc-alpha-4.5"), 5));
         assert_eq!((b.fps_avg, b.fps_min, b.frame_ms_avg, b.gpu_ms_avg), (60.0, Some(60.0), 16.0, 12.0));
         assert_eq!((b.vram_max_mb, b.vram_budget_mb), (9_000.0, 15_000.0));
+        assert_eq!(b.fps_bands.len(), FPS_BANDS.len());
+        let spent: Vec<_> = b.fps_bands.iter().filter(|f| f.ms > 0).copied().collect();
+        assert_eq!(spent, [FpsBand { from_fps: 60, ms: 4_000 }]);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -2245,6 +2268,26 @@ mod tests {
         let s = summary(&path, &q(0, i64::MAX / 4)).unwrap();
         assert_eq!(s.contract_stats.tracked_ms, 4_000);
         assert!(s.ship.vehicles[0].hydrogen_used > 0.0);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn samples_from_before_v11_have_no_time_per_frame_rate() {
+        let path = temp_db("v11_upgrade");
+        v4_history(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            for start in FPS_BANDS {
+                conn.execute(&format!("ALTER TABLE samples DROP COLUMN {}", db::fps_band_column(start)), []).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 10).unwrap();
+        }
+        let client = || summary(&path, &q(0, i64::MAX / 4)).unwrap().client.remove(0);
+        assert!(client().fps_bands.is_empty(), "read before the upgrade");
+        drop(db::open(&path).unwrap());
+        let b = client();
+        assert!(b.fps_bands.is_empty(), "upgraded, but nothing recorded since");
+        assert_eq!((b.frames, b.fps_avg), (5, 60.0), "the averages are kept");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
