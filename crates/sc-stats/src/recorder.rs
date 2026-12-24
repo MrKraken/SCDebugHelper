@@ -2,12 +2,14 @@
 //! for process detection, heartbeats and retention.
 
 use crate::db::{self, SqliteSink};
+use crate::gear::{self, GearTracker};
 use crate::model::Frame;
 use crate::process;
 use crate::tracker::{GameProcess, Tracker};
-use sc_gamelog::{LogParser, Tailer, kind as log_kind};
+use sc_gamelog::{LogParser, Tailer, kind as log_kind, parse_timestamp};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -46,6 +48,9 @@ pub enum RecorderState {
 struct LogIngest {
     tailer: Tailer,
     parser: LogParser,
+    gear: GearTracker,
+    /// When the gear still in use was last written, to extend it every few seconds rather than on every line.
+    gear_written_ms: i64,
     /// The account's current character, from the log's login lines; names the player for log events.
     character: Option<String>,
     last_error: Option<String>,
@@ -83,6 +88,8 @@ impl Inner {
             self.log = Some(LogIngest {
                 tailer: Tailer::new(path),
                 parser: LogParser::new(),
+                gear: GearTracker::default(),
+                gear_written_ms: 0,
                 character: None,
                 last_error: None,
             });
@@ -126,19 +133,41 @@ impl Inner {
                 return;
             }
         };
-        let events: Vec<_> = lines.iter().flat_map(|line| ingest.parser.parse_line(line)).collect();
+        let mut events = Vec::new();
+        for line in &lines {
+            let parsed = ingest.parser.parse_line(line);
+            if let Some((at, _)) = parse_timestamp(line) {
+                ingest.gear.line(at, &parsed);
+            }
+            // Attachments are kept as time per slot in `gear`, not line by line.
+            events.extend(parsed.into_iter().filter(|e| e.kind != log_kind::ATTACHED));
+        }
+        let gear = if ingest.gear.changed() || (!lines.is_empty() && now - ingest.gear_written_ms >= SLOW_INTERVAL_MS) {
+            ingest.gear_written_ms = now;
+            ingest.gear.take_rows()
+        } else {
+            Vec::new()
+        };
         for e in &events {
             if e.kind == log_kind::LOGIN_CHARACTER && e.state.as_deref() == Some("current") {
                 ingest.character = e.subject.clone();
             }
         }
+        let character = ingest.character.clone();
+        let oldest = (self.retention_days > 0).then(|| now - i64::from(self.retention_days) * DAY_MS);
+        let live = self.tracker.log_context();
+        if !gear.is_empty() && self.exec("BEGIN") {
+            for row in gear.iter().filter(|g| oldest.is_none_or(|t| g.end_ms >= t)) {
+                if let Err(e) = gear::write(&self.tracker.sink().conn, row, &live) {
+                    log::warn!("stats: could not record gear: {e}");
+                }
+            }
+            self.exec("COMMIT");
+        }
         if events.is_empty() {
             return;
         }
 
-        let character = ingest.character.clone();
-        let oldest = (self.retention_days > 0).then(|| now - i64::from(self.retention_days) * DAY_MS);
-        let live = self.tracker.log_context();
         if !self.exec("BEGIN") {
             return;
         }
@@ -255,9 +284,10 @@ impl Recorder {
         let worker = {
             let inner = inner.clone();
             let watch_process = config.watch_process;
+            let db_path = config.db_path.clone();
             std::thread::Builder::new()
                 .name("sc-stats".into())
-                .spawn(move || worker(inner, rx, watch_process))
+                .spawn(move || worker(inner, rx, watch_process, db_path))
                 .map_err(|e| format!("could not start the stats worker: {e}"))?
         };
         Ok(Recorder {
@@ -330,8 +360,70 @@ impl Drop for Recorder {
     }
 }
 
-fn worker(inner: Arc<Mutex<Inner>>, stop: mpsc::Receiver<()>, watch_process: bool) {
+/// Fills in gear from logs written before it was recorded: once per install folder, on its own thread so that a
+/// pile of logs doesn't hold up the heartbeat.
+struct Backfill {
+    /// Folders looked at in this run. One that failed is tried again the next time the app starts.
+    seen: Vec<PathBuf>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Backfill {
+    fn new() -> Self {
+        Self { seen: Vec::new(), stop: Arc::new(AtomicBool::new(false)), thread: None }
+    }
+
+    /// Starts on the default installs, and on the running game's own folder once it is known.
+    fn poll(&mut self, inner: &Mutex<Inner>, db_path: &Path) {
+        if self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        let (running, retention_days) = {
+            let inner = lock(inner);
+            if !inner.leader || !inner.ingest_log {
+                return;
+            }
+            let running = inner.log.as_ref().and_then(|l| l.tailer.path().parent()).map(Path::to_path_buf);
+            (running, inner.retention_days)
+        };
+        let roots: Vec<PathBuf> = sc_passphrase::candidate_roots(None, running.as_slice())
+            .into_iter()
+            .filter(|r| !self.seen.contains(r))
+            .collect();
+        if roots.is_empty() {
+            return;
+        }
+        self.seen.extend(roots.iter().cloned());
+        let (db_path, stop) = (db_path.to_path_buf(), self.stop.clone());
+        let spawned = std::thread::Builder::new().name("sc-stats-gear".into()).spawn(move || {
+            for root in roots {
+                match gear::backfill(&db_path, &root, retention_days, db::now_ms(), &stop) {
+                    Ok(Some(n)) => log::info!("stats: added {n} gear records from the logs in {}", root.display()),
+                    Ok(None) => {}
+                    Err(e) => log::warn!("stats: could not add gear from old logs: {e}"),
+                }
+            }
+        });
+        match spawned {
+            Ok(thread) => self.thread = Some(thread),
+            Err(e) => log::warn!("stats: could not start reading old logs: {e}"),
+        }
+    }
+}
+
+impl Drop for Backfill {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn worker(inner: Arc<Mutex<Inner>>, stop: mpsc::Receiver<()>, watch_process: bool, db_path: PathBuf) {
     let mut last_slow = db::now_ms();
+    let mut backfill = Backfill::new();
     loop {
         match stop.recv_timeout(Duration::from_secs(1)) {
             Err(RecvTimeoutError::Timeout) => {}
@@ -341,13 +433,18 @@ fn worker(inner: Arc<Mutex<Inner>>, stop: mpsc::Receiver<()>, watch_process: boo
         if now - last_slow >= SLOW_INTERVAL_MS {
             last_slow = now;
             let game = watch_process.then(process::detect_game);
-            let mut inner = lock(&inner);
-            if let Some(game) = game {
-                inner.report_process(now, game);
+            {
+                let mut inner = lock(&inner);
+                if let Some(game) = game {
+                    inner.report_process(now, game);
+                }
+                inner.maintain(now);
+                inner.ingest_log(now);
+                inner.settle_contracts();
             }
-            inner.maintain(now);
-            inner.ingest_log(now);
-            inner.settle_contracts();
+            if watch_process {
+                backfill.poll(&inner, &db_path);
+            }
         } else {
             let mut inner = lock(&inner);
             if inner.leader {
@@ -451,6 +548,25 @@ mod tests {
         }
         assert_eq!(count(&path, "SELECT COUNT(*) FROM log_events"), 2);
         drop(passive);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn gear_is_recorded_as_time_not_as_log_events() {
+        let path = temp_db("gear_live");
+        let log = path.parent().unwrap().join("Game.log");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&log, crate::gear::tests::session()).unwrap();
+        for _ in 0..2 {
+            // The second run reads the same log from the top.
+            let recorder = Recorder::start(config(&path, "app")).unwrap();
+            let mut inner = lock(&recorder.inner);
+            inner.follow_game_log(&log);
+            inner.ingest_log(db::now_ms());
+        }
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM log_events WHERE kind = 'attached'"), 0);
+        assert_eq!(count(&path, "SELECT COUNT(*) FROM gear WHERE item = 'helmet_a'"), 1, "once, however often it is read");
+        assert_eq!(count(&path, "SELECT SUM(end_ms - start_ms) FROM gear WHERE item = 'helmet_a'"), 600_000);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

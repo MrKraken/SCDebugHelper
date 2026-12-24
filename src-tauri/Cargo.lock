@@ -3503,6 +3503,7 @@ dependencies = [
  "log",
  "rusqlite",
  "sc-gamelog",
+ "sc-passphrase",
  "serde",
  "serde_json",
  "windows-sys 0.59.0",

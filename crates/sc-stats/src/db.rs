@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sc_gamelog::LogEvent;
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 
 /// The schema version this build writes. Databases newer than this are refused for writing (see [`open`]).
 pub const SUPPORTED_SCHEMA: i32 = SCHEMA_VERSION;
@@ -318,6 +318,29 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         if let Err(e) = crate::missions::rebuild(conn, now_ms()) {
             log::warn!("stats: could not build missions from Game.log: {e}");
         }
+    }
+    if version < 10 {
+        // v10: how long each item was worn, holstered or held (from Game.log), and which one-time jobs have finished.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS gear (
+                 id INTEGER PRIMARY KEY,
+                 start_ms INTEGER NOT NULL,
+                 end_ms INTEGER NOT NULL,
+                 player TEXT,
+                 channel TEXT,
+                 branch TEXT,
+                 p4_change TEXT,
+                 slot TEXT NOT NULL,
+                 item TEXT NOT NULL,
+                 entity_id TEXT NOT NULL,
+                 UNIQUE (start_ms, slot, entity_id)
+             );
+             CREATE INDEX IF NOT EXISTS gear_item ON gear(item, slot);
+             CREATE TABLE IF NOT EXISTS jobs (
+                 name TEXT PRIMARY KEY,
+                 done_ms INTEGER NOT NULL
+             );",
+        )?;
     }
     if version < SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -656,6 +679,7 @@ pub fn purge_older_than(conn: &Connection, days: u32, now: i64) -> rusqlite::Res
     removed += conn.execute("DELETE FROM contract_tracks WHERE end_ms < ?1 AND open = 0", params![cutoff])?;
     removed += conn.execute("DELETE FROM missions WHERE COALESCE(ended_ms, last_announced_ms) < ?1", params![cutoff])?;
     removed += conn.execute("DELETE FROM log_events WHERE at_ms < ?1", params![cutoff])?;
+    removed += conn.execute("DELETE FROM gear WHERE end_ms < ?1", params![cutoff])?;
     Ok(removed)
 }
 
@@ -679,7 +703,7 @@ pub fn clear_history(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "DELETE FROM intervals WHERE open = 0; DELETE FROM samples WHERE open = 0; DELETE FROM metrics WHERE open = 0;
          DELETE FROM events; DELETE FROM contracts; DELETE FROM log_events; DELETE FROM missions;
-         DELETE FROM contract_tracks WHERE open = 0;",
+         DELETE FROM contract_tracks WHERE open = 0; DELETE FROM gear;",
     )
 }
 
@@ -992,7 +1016,7 @@ pub(crate) mod tests {
         }
         let conn = open(&path).unwrap();
         let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, SCHEMA_VERSION);
         assert!(path.with_file_name("stats.db.v8.bak").exists(), "a copy is kept before the upgrade");
         let backup = Connection::open(path.with_file_name("stats.db.v8.bak")).unwrap();
         let old: i32 = backup.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();

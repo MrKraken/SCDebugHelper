@@ -105,6 +105,8 @@ You can filter stats by date, channel, branch, player, and wipe status. The view
 
 **Contracts** lists every mission you accepted, read from `Game.log`, with its result. Contracts don't survive the end of a session. If you log out, change shard, or aren't back within 15 minutes of a crash or disconnect, open contracts show as **Lost**, with the reason. A contract you return to in time, and that the game brings back, stays open. Giver, objectives and tracked time are added when the telemetry tracked the contract. **Import old logs** also brings in missions from sessions that recording missed.
 
+**Most used gear** ranks armour by time worn, and weapons and tools by time in hand or time equipped (holstered or on your back), from `Game.log`. Click a column heading to sort by it, and again to reverse the order. Only time in the persistent universe counts, and each skin is its own item. The first time the app records with this version, it also reads the game's backed-up logs from the date your recorded history starts. The log doesn't say when something is dropped, so a dropped item can count until its slot is used again.
+
 <img width="1005" height="745" alt="image" src="https://github.com/user-attachments/assets/69dfbcf9-f029-4f36-975c-669332a8cfab" />
 <img width="1005" height="996" alt="image" src="https://github.com/user-attachments/assets/5e6ac6d3-bf9c-432f-9ec3-94c224a581ad" />
 

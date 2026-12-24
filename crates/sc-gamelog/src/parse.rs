@@ -28,6 +28,9 @@ pub mod kind {
     pub const INSURANCE_CLAIM: &str = "insurance_claim";
     /// An item was equipped: `item` class, `subject` port.
     pub const EQUIP: &str = "equip";
+    /// An item was attached to one of the player's slots (worn, holstered, held): `item` class, `subject` slot, `ref_id`
+    /// item id, `target` player. The whole kit is attached again each time the character loads, body first.
+    pub const ATTACHED: &str = "attached";
     /// An item was stored: `item` class, `target` who stored it.
     pub const STORE: &str = "store";
     /// A quantum drive arrived: `subject` vehicle, `state` what the log called the arrival.
@@ -262,6 +265,7 @@ impl LogParser {
             "SHUDEvent_OnNotification" => notification(body),
             "CWallet::ProcessClaimToNextStep" => insurance_claim(body),
             "EquipItem" => equip(body),
+            "AttachmentReceived" => attached(body),
             "StoreItem" => store(body),
             "Boundary Violation" => boundary_violation(body),
             "AccountLoginCharacterStatus_Character" => login_character(body),
@@ -567,6 +571,29 @@ fn equip(body: &str) -> Option<LogEvent> {
     })
 }
 
+/// `Player[X] Attachment[<class>_<id>, <class>, <id>] Status[persistent] Port[Armor_Helmet] ...`. Only `persistent`
+/// attachments count: `local` ones are the client's placeholder until the server answers.
+fn attached(body: &str) -> Option<LogEvent> {
+    let mut s = body;
+    let player = take(&mut s, "Player[", "]")?;
+    let attachment = take(&mut s, "Attachment[", "]")?;
+    let status = take(&mut s, "Status[", "]")?;
+    let port = take(&mut s, "Port[", "]")?;
+    if status != "persistent" {
+        return None;
+    }
+    let mut parts = attachment.rsplit(", ");
+    let (id, class) = (parts.next()?, parts.next()?);
+    Some(LogEvent {
+        kind: kind::ATTACHED,
+        item: Some(non_empty(class)?),
+        subject: Some(non_empty(port)?),
+        ref_id: Some(non_empty(id)?),
+        target: non_empty(player),
+        ..Default::default()
+    })
+}
+
 fn store(body: &str) -> Option<LogEvent> {
     let mut s = body;
     let item_id = take(&mut s, "' [", "]")?;
@@ -860,6 +887,15 @@ mod tests {
         assert_eq!(store.item.as_deref(), Some("dmc_frontier_gloves_01_01_15"));
         assert_eq!(store.target.as_deref(), Some("MrKraken"));
         assert_eq!(store.ref_id.as_deref(), Some("9730543433777"));
+
+        let line = |status: &str| format!("<2026-12-24T13:57:00.581Z> [Notice] <AttachmentReceived> Player[Pilot] Attachment[behr_rifle_ballistic_03_1023595568903, behr_rifle_ballistic_03, 1023595568903] Status[{status}] Port[wep_stocked_3] Elapsed[36.1] [Team_CoreGameplayFeatures][Inventory]");
+        let attached = one(&line("persistent"));
+        assert_eq!(attached.kind, kind::ATTACHED);
+        assert_eq!(attached.item.as_deref(), Some("behr_rifle_ballistic_03"));
+        assert_eq!(attached.subject.as_deref(), Some("wep_stocked_3"));
+        assert_eq!(attached.ref_id.as_deref(), Some("1023595568903"));
+        assert_eq!(attached.target.as_deref(), Some("Pilot"));
+        assert!(LogParser::new().parse_line(&line("local")).is_empty(), "placeholders are ignored");
     }
 
     #[test]

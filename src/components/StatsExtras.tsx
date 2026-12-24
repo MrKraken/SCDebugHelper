@@ -1,5 +1,4 @@
 import { useMemo } from "react";
-import { ArrowDown, ArrowUp } from "lucide-react";
 import { api, type StatsEconomy, type StatsShipSort, type StatsShipVehicle, type StatsSummary } from "../lib/tauri";
 import { type WipeFlag, type WipeView, clampingWipe, wipesFor } from "../lib/wipes";
 import {
@@ -14,7 +13,7 @@ import {
     hourlyRate,
 } from "../lib/statsRange";
 import { Bars, Section, TimeDonut, entryBars } from "./StatsParts";
-import { type Column, LocalTable, PagedTable, usePersisted } from "./StatsTable";
+import { type Column, LocalTable, PagedTable, SortButton, usePersisted } from "./StatsTable";
 
 const EMPTY = "Nothing recorded in this range.";
 
@@ -184,27 +183,6 @@ const isShipOrder = (v: unknown): v is ShipOrder =>
     typeof v === "object" && v !== null && isShipSort((v as { sort: unknown }).sort) && typeof (v as { desc: unknown }).desc === "boolean";
 
 type ShipOrder = { sort: StatsShipSort; desc: boolean };
-
-/** Click to sort by the column, click again to flip between top and bottom. */
-function SortButton({ label, column, order, onSort }: {
-    label: string;
-    column: StatsShipSort;
-    order: ShipOrder;
-    onSort: (column: StatsShipSort) => void;
-}) {
-    const active = order.sort === column;
-    return (
-        <button
-            type="button"
-            onClick={() => onSort(column)}
-            className={`inline-flex items-center gap-0.5 hover:text-slate-300 ${active ? "text-gold" : ""}`}
-            title={active ? (order.desc ? "Highest first; click for lowest first" : "Lowest first; click for highest first") : "Sort by this column"}
-        >
-            {label}
-            {active && (order.desc ? <ArrowDown size={11} /> : <ArrowUp size={11} />)}
-        </button>
-    );
-}
 
 function ShipTable() {
     const [order, setOrder] = usePersisted<ShipOrder>("ship:order", { sort: "seated", desc: true }, isShipOrder);
