@@ -1,4 +1,5 @@
 import { type DependencyList, type ReactNode, createContext, useContext, useEffect, useRef, useState } from "react";
+import { ArrowDown, ArrowUp } from "lucide-react";
 import type { StatsPage, StatsQuery } from "../lib/statsTypes";
 
 /** The filters every table on the stats page is fetched with. A new object on each load, so tables refresh with it. */
@@ -140,6 +141,27 @@ export function DataTable<T>({ columns, rows, rowKey, rowClass, onRowClick, rowT
                 ))}
             </tbody>
         </table>
+    );
+}
+
+/** Click to sort by the column, click again to flip between top and bottom. */
+export function SortButton<S extends string>({ label, column, order, onSort }: {
+    label: string;
+    column: S;
+    order: { sort: S; desc: boolean };
+    onSort: (column: S) => void;
+}) {
+    const active = order.sort === column;
+    return (
+        <button
+            type="button"
+            onClick={() => onSort(column)}
+            className={`inline-flex items-center gap-0.5 hover:text-slate-300 ${active ? "text-gold" : ""}`}
+            title={active ? (order.desc ? "Highest first; click for lowest first" : "Lowest first; click for highest first") : "Sort by this column"}
+        >
+            {label}
+            {active && (order.desc ? <ArrowDown size={11} /> : <ArrowUp size={11} />)}
+        </button>
     );
 }
 

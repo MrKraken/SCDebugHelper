@@ -10,7 +10,7 @@ use crate::query::{Page, Query, paged, sample_filter};
 use crate::tracker::LogContext;
 use rusqlite::{Connection, OptionalExtension, params};
 use sc_gamelog::{LogEvent, LogParser, kind, parse_timestamp};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -253,7 +253,16 @@ pub struct WeaponEntry {
     pub item: String,
     pub held_ms: i64,
     /// Time in a holster, on the back or on the belt.
-    pub carried_ms: i64,
+    pub equipped_ms: i64,
+}
+
+/// What the weapon list can be ordered by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeaponSort {
+    #[default]
+    Held,
+    Equipped,
 }
 
 const OVERLAP: &str = "MIN(end_ms, ?2) - MAX(start_ms, ?1)";
@@ -270,18 +279,29 @@ pub(crate) fn armour_list(conn: &Connection, q: &Query, limit: i64) -> Result<Pa
     })
 }
 
-/// Weapons and tools, longest in hand first. Anything else held (food, boxes) is left out by only listing items that
+/// Weapons and tools, by time in hand or time equipped. Anything else held (food, boxes) is left out by only listing items that
 /// were in a holster at some point, in the range or not.
-pub(crate) fn weapon_list(conn: &Connection, q: &Query, limit: i64) -> Result<Page<WeaponEntry>, String> {
+pub(crate) fn weapon_list(
+    conn: &Connection,
+    q: &Query,
+    sort: WeaponSort,
+    descending: bool,
+    limit: i64,
+) -> Result<Page<WeaponEntry>, String> {
+    let (first, second) = match sort {
+        WeaponSort::Held => ("held", "equipped"),
+        WeaponSort::Equipped => ("equipped", "held"),
+    };
+    let direction = if descending { "DESC" } else { "ASC" };
     let sql = format!(
         "SELECT item, SUM(CASE WHEN {IN_HAND} THEN {OVERLAP} ELSE 0 END) AS held,
-             SUM(CASE WHEN {HOLSTERED} THEN {OVERLAP} ELSE 0 END) AS carried
+             SUM(CASE WHEN {HOLSTERED} THEN {OVERLAP} ELSE 0 END) AS equipped
          FROM gear WHERE item IN (SELECT item FROM gear WHERE {HOLSTERED}) AND {}
-         GROUP BY item ORDER BY held DESC, carried DESC, item",
+         GROUP BY item ORDER BY {first} {direction}, {second} {direction}, item",
         sample_filter(q)
     );
     paged(conn, &sql, params![q.from_ms, q.to_ms, q.channel, q.player, q.other(), q.list()], limit, |r| {
-        Ok(WeaponEntry { item: r.get(0)?, held_ms: r.get(1)?, carried_ms: r.get(2)? })
+        Ok(WeaponEntry { item: r.get(0)?, held_ms: r.get(1)?, equipped_ms: r.get(2)? })
     })
 }
 
@@ -403,19 +423,24 @@ pub(crate) mod tests {
         }
         let armour = armour_list(&conn, &everything(), 10).unwrap();
         assert_eq!(armour.rows, [ArmourEntry { item: "helmet_a".into(), slot: "Armor_Helmet".into(), worn_ms: 600_000 }]);
-        let weapons = weapon_list(&conn, &everything(), 10).unwrap();
+        let weapons = weapon_list(&conn, &everything(), WeaponSort::Held, true, 10).unwrap();
         assert_eq!(
             weapons.rows,
             [
-                WeaponEntry { item: "rifle".into(), held_ms: 120_000, carried_ms: 480_000 },
-                WeaponEntry { item: "pistol".into(), held_ms: 0, carried_ms: 600_000 },
+                WeaponEntry { item: "rifle".into(), held_ms: 120_000, equipped_ms: 480_000 },
+                WeaponEntry { item: "pistol".into(), held_ms: 0, equipped_ms: 600_000 },
             ],
             "the drink was never holstered; the pistol was never drawn"
         );
 
+        let first = |sort, descending| weapon_list(&conn, &everything(), sort, descending, 1).unwrap().rows[0].item.clone();
+        assert_eq!(first(WeaponSort::Held, false), "pistol", "sorted before it is trimmed");
+        assert_eq!(first(WeaponSort::Equipped, true), "pistol");
+        assert_eq!(first(WeaponSort::Equipped, false), "rifle");
+
         let (from, _) = parse_timestamp("<2026-12-19T09:02:00.000Z> x").unwrap();
-        let clipped = weapon_list(&conn, &Query::between(from, from + 120_000), 1).unwrap();
-        assert_eq!((clipped.rows[0].held_ms, clipped.rows[0].carried_ms, clipped.total), (60_000, 60_000, 2));
+        let clipped = weapon_list(&conn, &Query::between(from, from + 120_000), WeaponSort::Held, true, 1).unwrap();
+        assert_eq!((clipped.rows[0].held_ms, clipped.rows[0].equipped_ms, clipped.total), (60_000, 60_000, 2));
         let mut ptu = everything();
         ptu.channel = Some("PTU".into());
         assert_eq!(armour_list(&conn, &ptu, 10).unwrap().total, 0);
