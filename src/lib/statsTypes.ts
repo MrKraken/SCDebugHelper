@@ -272,6 +272,8 @@ export interface StatsClientBuild {
     gpu_ms_avg: number;
     vram_max_mb: number;
     vram_budget_mb: number;
+    /** In-game time per frame-rate band, lowest first; empty when none was recorded. */
+    fps_bands: { from_fps: number; ms: number }[];
 }
 
 export interface StatsTravel {

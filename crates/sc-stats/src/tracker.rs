@@ -3,8 +3,8 @@
 //! Pure apart from the [`Sink`] it writes to; all times are passed in (UTC unix milliseconds).
 
 use crate::model::{
-    ActorObs, CARRY_MS, ContractObs, EventKind, Frame, PATH_SEPARATOR, PerfObs, Place, SurvivalObs, VehicleObs,
-    WeaponsObs, kind, shield_face_name, vehicle_class, vehicle_label,
+    ActorObs, CARRY_MS, ContractObs, EventKind, FPS_BANDS, Frame, PATH_SEPARATOR, PerfObs, Place, SurvivalObs, VehicleObs,
+    WeaponsObs, fps_band, kind, shield_face_name, vehicle_class, vehicle_label,
 };
 use std::collections::HashMap;
 
@@ -86,6 +86,8 @@ pub struct SampleRow {
     pub cperf_n: i64,
     pub cfps_sum: f64,
     pub cfps_min: Option<f64>,
+    /// In-game milliseconds in each of [`FPS_BANDS`].
+    pub cfps_ms: [i64; FPS_BANDS.len()],
     pub frame_ms_sum: f64,
     pub frame_ms_max: f64,
     pub main_ms_sum: f64,
@@ -195,7 +197,7 @@ struct Open {
     id: Option<i64>,
 }
 
-/// Longest frame gap that counts towards distance flown.
+/// Longest frame gap that counts towards distance flown and time at a frame rate.
 const MAX_DT_MS: i64 = 1_000;
 const SAMPLE_MS: i64 = 60_000;
 /// Speeds above this are treated as bad data.
@@ -278,6 +280,8 @@ struct SampleDelta {
     decoys: i64,
     noise: i64,
     perf: Option<PerfObs>,
+    /// In-game time the client frame rate in `perf` stands for.
+    fps_ms: i64,
     hitches: i64,
     hydrogen_used: f64,
     quantum_fuel_used: f64,
@@ -306,6 +310,8 @@ pub struct Tracker<S: Sink> {
     jump: Option<Jump>,
     combat: Option<CombatBase>,
     last_hitches: Option<u32>,
+    /// When the client frame rate was last read in game; `None` when the last reading was not in game.
+    last_fps_ms: Option<i64>,
     sample: Option<CurrentSample>,
     /// The previous state of the warning panel and landing gear, to tell when one changes.
     states_prev: HashMap<&'static str, String>,
@@ -359,6 +365,7 @@ impl<S: Sink> Tracker<S> {
             jump: None,
             combat: None,
             last_hitches: None,
+            last_fps_ms: None,
             sample: None,
             states_prev: HashMap::new(),
             pending_hits: HashMap::new(),
@@ -480,7 +487,7 @@ impl<S: Sink> Tracker<S> {
             self.want.remove(kind::IN_GAME);
         }
         self.sync(at);
-        self.observe_extras(at, frame, &context);
+        self.observe_extras(at, frame, in_game, &context);
 
         for event in &frame.events {
             self.sink.record_event(&EventRow {
@@ -803,6 +810,7 @@ impl<S: Sink> Tracker<S> {
         self.jump = None;
         self.combat = None;
         self.last_hitches = None;
+        self.last_fps_ms = None;
         self.sample = None;
         self.states_prev.clear();
         self.pending_hits.clear();
@@ -845,7 +853,7 @@ impl<S: Sink> Tracker<S> {
     }
 
     /// Combat, jump and sample tracking for one frame.
-    fn observe_extras(&mut self, at: i64, frame: &Frame, context: &Context) {
+    fn observe_extras(&mut self, at: i64, frame: &Frame, in_game: bool, context: &Context) {
         self.flush_hits(at, false);
         let dt_ms = self.last_frame_ms.map_or(0, |last| (at - last).clamp(0, MAX_DT_MS));
         let mut delta = SampleDelta::default();
@@ -998,6 +1006,11 @@ impl<S: Sink> Tracker<S> {
             delta.perf = Some(perf);
             if let Some(last) = self.last_hitches.replace(perf.hitches) {
                 delta.hitches = i64::from(perf.hitches.saturating_sub(last));
+            }
+            // A reading stands for the time since the one before it, so the first one in game counts for nothing.
+            let previous = std::mem::replace(&mut self.last_fps_ms, (in_game && perf.client_fps > 0.0).then_some(at));
+            if let (Some(last), Some(_)) = (previous, self.last_fps_ms) {
+                delta.fps_ms = (at - last).clamp(0, MAX_DT_MS);
             }
         }
         delta.heart_rate = frame
@@ -1217,6 +1230,7 @@ impl<S: Sink> Tracker<S> {
         if let Some(p) = d.perf.filter(|p| p.client_fps > 0.0 || p.frame_ms > 0.0) {
             r.cperf_n += 1;
             r.cfps_sum += f64::from(p.client_fps);
+            r.cfps_ms[fps_band(p.client_fps)] += d.fps_ms;
             if p.client_fps > 0.0 {
                 r.cfps_min = Some(r.cfps_min.map_or(f64::from(p.client_fps), |m| m.min(f64::from(p.client_fps))));
             }
@@ -2125,6 +2139,36 @@ pub(crate) mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    fn client_fps(state: &str, fps: f32) -> Frame {
+        Frame {
+            game: Some(GameObs {
+                state: Some(state.into()),
+                perf: Some(crate::model::PerfObs { client_fps: fps, ..Default::default() }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn in_game_time_is_split_by_client_frame_rate() {
+        let mut t = Tracker::new(MemorySink::default());
+        t.apply(0, &client_fps("front_end", 20.0));
+        t.apply(500, &client_fps("front_end", 20.0));
+        t.apply(1_000, &client_fps("in_game", 20.0)); // the time before it was in the menu
+        t.apply(1_100, &client_fps("in_game", 29.9));
+        t.apply(1_300, &client_fps("in_game", 30.0));
+        t.apply(1_600, &client_fps("in_game", 60.0));
+        t.apply(2_000, &client_fps("in_game", 0.0)); // not reported: neither this nor the next has a known length
+        t.apply(2_100, &client_fps("in_game", 60.0));
+        t.apply(12_100, &client_fps("in_game", 300.0)); // a long gap only counts for 1 s
+        t.apply(12_200, &client_fps("loading", 10.0));
+        t.finish(12_300);
+        let s = &t.sink().samples[0].0;
+        let spent: Vec<(u32, i64)> = FPS_BANDS.into_iter().zip(s.cfps_ms).filter(|(_, ms)| *ms > 0).collect();
+        assert_eq!(spent, [(20, 100), (30, 200), (60, 300), (240, 1_000)]);
     }
 
     #[test]
