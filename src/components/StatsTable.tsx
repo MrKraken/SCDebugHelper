@@ -144,7 +144,7 @@ export function DataTable<T>({ columns, rows, rowKey, rowClass, onRowClick, rowT
 }
 
 /** A table whose rows come from the database a page at a time; changing the size refetches only this table. */
-export function PagedTable<T>({ id, title, load, deps = [], columns, rowKey, rowClass }: {
+export function PagedTable<T>({ id, title, load, deps = [], columns, rowKey, rowClass, empty }: {
     /** Names the table in storage, so its row count is remembered. */
     id: string;
     title?: string;
@@ -154,6 +154,8 @@ export function PagedTable<T>({ id, title, load, deps = [], columns, rowKey, row
     columns: Column<T>[];
     rowKey: (row: T, index: number) => string;
     rowClass?: (row: T) => string;
+    /** Shown when there are no rows; without it the table is just left out. */
+    empty?: string;
 }) {
     const [limit, setLimit] = useRowLimit(id);
     const { page, error } = useStatsPage((q) => load(q, limit), [limit, ...deps]);
@@ -162,6 +164,7 @@ export function PagedTable<T>({ id, title, load, deps = [], columns, rowKey, row
         <div className="space-y-2">
             {title && <h3 className="text-[11px] uppercase tracking-wider text-slate-600">{title}</h3>}
             <TableError error={error} />
+            {empty && page?.rows.length === 0 && <p className="text-xs text-slate-600">{empty}</p>}
             {page && page.rows.length > 0 && (
                 <>
                     <DataTable columns={columns} rows={page.rows} rowKey={rowKey} rowClass={rowClass} />

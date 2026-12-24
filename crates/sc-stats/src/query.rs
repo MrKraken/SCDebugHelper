@@ -61,6 +61,10 @@ pub enum TableRequest {
     Sessions,
     /// Contracts accepted, by title, from Game.log.
     AcceptedContracts,
+    /// Armour, undersuits and backpacks by time worn (schema v10).
+    Armour,
+    /// Weapons and tools by time in hand (schema v10).
+    Weapons,
 }
 
 /// One page of the table `request` names, as JSON (the shape depends on the table).
@@ -77,6 +81,9 @@ pub fn table_page(path: &Path, q: &Query, request: &TableRequest, limit: i64) ->
         TableRequest::Contracts { giver } => json(contract_list(&conn, q, giver.as_deref(), limit)),
         TableRequest::UnmatchedTracks if version < 9 => empty(),
         TableRequest::UnmatchedTracks => json(unmatched_tracks(&conn, q, limit)),
+        TableRequest::Armour | TableRequest::Weapons if version < 10 => empty(),
+        TableRequest::Armour => json(crate::gear::armour_list(&conn, q, limit)),
+        TableRequest::Weapons => json(crate::gear::weapon_list(&conn, q, limit)),
         // Game.log events only exist once a recorder has upgraded the database to schema v5.
         _ if version < 5 => empty(),
         TableRequest::Blueprints => json(crate::log_query::blueprint_list(&conn, q, limit)),

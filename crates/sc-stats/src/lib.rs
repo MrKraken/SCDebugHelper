@@ -4,6 +4,7 @@
 //! API read the same database through [`query`].
 
 pub mod db;
+pub mod gear;
 pub mod import;
 pub mod cockpit_query;
 pub mod log_query;

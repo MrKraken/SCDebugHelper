@@ -29,6 +29,7 @@ import {
 } from "../components/StatsExtras";
 import { ClientSection, ContractsSection, SurvivalSection, SystemsSection } from "../components/StatsSystems";
 import { GameLogSection } from "../components/StatsGameLog";
+import { GearSection } from "../components/StatsGear";
 import { CockpitSection } from "../components/StatsCockpit";
 import { MoneyBreakdownSection } from "../components/StatsMoney";
 import { WipesSection } from "../components/StatsWipes";
@@ -321,6 +322,7 @@ export default function StatsView() {
                         <SystemsSection summary={summary} />
                         <CockpitSection summary={summary} />
                         <OnFootSection summary={summary} />
+                        <GearSection />
                         <SurvivalSection summary={summary} />
                         <CrimeSection summary={summary} />
                         <TravelSection summary={summary} />

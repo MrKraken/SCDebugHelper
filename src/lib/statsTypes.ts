@@ -368,7 +368,15 @@ export type StatsTableRequest =
     | { table: "blueprints" }
     | { table: "game_events" }
     | { table: "sessions" }
-    | { table: "accepted_contracts" };
+    | { table: "accepted_contracts" }
+    | { table: "armour" }
+    | { table: "weapons" };
+
+/** One armour piece, undersuit or backpack (a skin is its own item) and how long it was worn. */
+export interface StatsArmour { item: string; slot: string; worn_ms: number }
+
+/** One weapon or tool: time in hand, and time in a holster, on the back or on the belt. */
+export interface StatsWeapon { item: string; held_ms: number; carried_ms: number }
 
 export interface StatsSummary {
     from_ms: number;
